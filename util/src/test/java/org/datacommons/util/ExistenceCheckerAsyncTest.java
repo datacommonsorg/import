@@ -696,6 +696,69 @@ public class ExistenceCheckerAsyncTest {
     }
   }
 
+  @Test
+  public void testChunkLogUnwrapsToGlobalLogWithoutRaceOrDoubleCount() throws Exception {
+    CountDownLatch allowResponse = new CountDownLatch(1);
+    AtomicInteger apiCalls = new AtomicInteger(0);
+    activeHandler =
+        req -> {
+          apiCalls.incrementAndGet();
+          allowResponse.await(10, TimeUnit.SECONDS);
+          return new ResponseSpec(200, buildV2NodeResponse(req, dcid -> List.of()));
+        };
+
+    LogWrapper mainLog = new LogWrapper(Debug.Log.newBuilder(), Path.of("InMemory"));
+    int numThreads = 8;
+    int chunksPerThread = 20;
+    int expectedTotal = numThreads * chunksPerThread;
+
+    try (ExistenceChecker checker = new ExistenceChecker(httpClient, false, mainLog, 50, 4, 20L)) {
+      ExecutorService pool = Executors.newFixedThreadPool(numThreads);
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < numThreads; t++) {
+        final int tid = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  for (int c = 0; c < chunksPerThread; c++) {
+                    ChunkLog chunkLog = mainLog.newChunkLog();
+                    LogCb cb =
+                        new LogCb(chunkLog, Debug.Log.Level.LEVEL_ERROR, "t" + tid + ".csv", c + 1L)
+                            .setDetail(LogCb.PREF_KEY, Vocabulary.OBSERVATION_ABOUT)
+                            .setDetail(LogCb.NODE_KEY, "missing_shared_place")
+                            .setCounterSuffix(Vocabulary.OBSERVATION_ABOUT);
+                    checker.submitNodeCheck("missing_shared_place", cb);
+                    // Merge chunkLog BEFORE the async HTTP call completes to simulate workers
+                    // committing chunks while existence batches are still in flight.
+                    synchronized (mainLog) {
+                      mainLog.mergeChunk(chunkLog);
+                    }
+                  }
+                  return null;
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get(15, TimeUnit.SECONDS);
+      }
+      pool.shutdownNow();
+
+      allowResponse.countDown();
+      checker.drainRemoteCalls();
+
+      Debug.Log log = mainLog.getLog();
+      assertEquals(1, apiCalls.get());
+      assertEquals(
+          expectedTotal,
+          getCounterLong(
+              log, Debug.Log.Level.LEVEL_ERROR, "Existence_MissingReference_observationAbout"));
+      assertEquals(
+          LogWrapper.MAX_MESSAGES_PER_COUNTER,
+          countEntries(log, "Existence_MissingReference_observationAbout"));
+      assertEquals(
+          expectedTotal, getCounterLong(log, Debug.Log.Level.LEVEL_INFO, "Existence_NumChecks"));
+    }
+  }
+
   private static long getCounterLong(Debug.Log log, Debug.Log.Level level, String counter) {
     Debug.Log.CounterSet cs = log.getLevelSummaryMap().get(level.name());
     if (cs == null) {

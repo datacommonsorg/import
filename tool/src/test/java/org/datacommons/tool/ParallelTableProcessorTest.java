@@ -401,4 +401,100 @@ public class ParallelTableProcessorTest {
         ParallelTableProcessor.computeMaxInFlightChunks(
             300, 384L * 1024 * 1024 * 1024, 4 * 1024 * 1024));
   }
+
+  @Test
+  public void spilledConsistencyCheck_matchesInMemoryAndCleansSpillDir() throws Exception {
+    File tmcf = testFolder.newFile("spill.tmcf");
+    Files.writeString(
+        tmcf.toPath(),
+        "Node: E:Spill->E0\n"
+            + "typeOf: dcid:StatVarObservation\n"
+            + "variableMeasured: dcid:Count_Person\n"
+            + "observationAbout: C:Spill->Place\n"
+            + "observationDate: C:Spill->Date\n"
+            + "value: C:Spill->Val\n",
+        StandardCharsets.UTF_8);
+
+    // 45 distinct places + 40 inconsistent duplicates (> MAX_MESSAGES_PER_COUNTER = 30) to exercise
+    // partitioned spill, top-30 exemplar ordering, remaining long counter increment, and exact
+    // retroactive deductions on NumRowSuccesses/NumNodeSuccesses/NumPVSuccesses.
+    File csv = testFolder.newFile("spill.csv");
+    StringBuilder sb = new StringBuilder("Place,Date,Val\n");
+    for (int i = 0; i < 45; i++) {
+      sb.append("dcid:geoId/")
+          .append(String.format("%05d", i))
+          .append(",2020,")
+          .append(100 + i)
+          .append('\n');
+    }
+    for (int i = 0; i < 40; i++) {
+      sb.append("dcid:geoId/")
+          .append(String.format("%05d", i))
+          .append(",2020,")
+          .append(900 + i)
+          .append('\n');
+    }
+    Files.writeString(csv.toPath(), sb.toString(), StandardCharsets.UTF_8);
+
+    Path outMem = testFolder.newFolder("spill_inmem").toPath();
+    Path outSpill = testFolder.newFolder("spill_disk").toPath();
+
+    String prevThreshold = System.getProperty("dc.import.consistencySpillThreshold");
+    String prevParts = System.getProperty("dc.import.consistencySpillPartitions");
+    try {
+      // Run 1: in-memory baseline (-n=1).
+      System.clearProperty("dc.import.consistencySpillThreshold");
+      System.clearProperty("dc.import.consistencySpillPartitions");
+      Args aMem =
+          buildArgs(
+              new File[] {tmcf, csv}, outMem, 1, Args.ResolutionMode.LOCAL, true, false, false);
+      assertEquals(Integer.valueOf(0), Processor.process(aMem, 128, 128, 64L * 1024 * 1024));
+
+      // Run 2: forced disk spill (-n=4, threshold=5, 4 partitions).
+      System.setProperty("dc.import.consistencySpillThreshold", "5");
+      System.setProperty("dc.import.consistencySpillPartitions", "4");
+      Args aSpill =
+          buildArgs(
+              new File[] {tmcf, csv}, outSpill, 4, Args.ResolutionMode.LOCAL, true, false, false);
+      assertEquals(Integer.valueOf(0), Processor.process(aSpill, 128, 128, 64L * 1024 * 1024));
+    } finally {
+      if (prevThreshold == null) {
+        System.clearProperty("dc.import.consistencySpillThreshold");
+      } else {
+        System.setProperty("dc.import.consistencySpillThreshold", prevThreshold);
+      }
+      if (prevParts == null) {
+        System.clearProperty("dc.import.consistencySpillPartitions");
+      } else {
+        System.setProperty("dc.import.consistencySpillPartitions", prevParts);
+      }
+    }
+
+    Debug.Log logMem = parseReport(outMem.resolve("report.json"));
+    Debug.Log logSpill = parseReport(outSpill.resolve("report.json"));
+    assertEquals(logMem.getLevelSummaryMap(), logSpill.getLevelSummaryMap());
+    assertEquals(logMem.getEntriesList(), logSpill.getEntriesList());
+    assertEquals(
+        45L,
+        logSpill
+            .getLevelSummaryMap()
+            .get("LEVEL_INFO")
+            .getCountersMap()
+            .get("NumRowSuccesses")
+            .longValue());
+    assertEquals(
+        40L,
+        logSpill
+            .getLevelSummaryMap()
+            .get("LEVEL_ERROR")
+            .getCountersMap()
+            .get("Sanity_InconsistentSvObsValues")
+            .longValue());
+
+    // Verify no leftover temp spill directory remains inside outputDir.
+    try (var children = Files.list(outSpill)) {
+      assertTrue(
+          children.noneMatch(p -> p.getFileName().toString().startsWith(".dc_import_spill_")));
+    }
+  }
 }
