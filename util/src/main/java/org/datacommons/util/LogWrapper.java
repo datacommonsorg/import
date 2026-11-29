@@ -30,7 +30,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.apache.commons.io.FileUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -63,7 +65,19 @@ public class LogWrapper {
   private AtomicLong currentCount = new AtomicLong();
   // A copy of the counters that are updated into the Log before persisting.
   // The list is indexed by the Log.Level enum value.
-  private final List<ConcurrentHashMap<String, Long>> counterMaps = new ArrayList<>();
+  private final List<ConcurrentHashMap<String, LongAdder>> counterMaps;
+  // Number of full entry messages stored per (level, counterKey), capped at
+  // MAX_MESSAGES_PER_COUNTER.
+  private final List<ConcurrentHashMap<String, AtomicInteger>> entryCountMaps;
+
+  // Lightweight constructor for non-persisting worker-local subclasses (e.g. ChunkLog).
+  protected LogWrapper() {
+    this.log = null;
+    this.persistLog = false;
+    this.logPath = null;
+    this.counterMaps = null;
+    this.entryCountMaps = null;
+  }
 
   public LogWrapper(Debug.Log.Builder log, Path outputDir) {
     this.log = log;
@@ -72,6 +86,8 @@ public class LogWrapper {
     logger.info(
         "Report written periodically to {}", logPath.toAbsolutePath().normalize().toString());
     lastStatusAt = Instant.now();
+    this.counterMaps = new ArrayList<>();
+    this.entryCountMaps = new ArrayList<>();
     initCounterMap();
   }
 
@@ -80,6 +96,8 @@ public class LogWrapper {
     this.persistLog = false;
     this.logPath = null;
     lastStatusAt = Instant.now();
+    this.counterMaps = new ArrayList<>();
+    this.entryCountMaps = new ArrayList<>();
     initCounterMap();
   }
 
@@ -87,13 +105,43 @@ public class LogWrapper {
     int num_levels = Debug.Log.Level.values().length;
     for (int i = 0; i < num_levels; i++) {
       counterMaps.add(new ConcurrentHashMap<>());
+      entryCountMaps.add(new ConcurrentHashMap<>());
     }
+  }
+
+  protected boolean isNoOp() {
+    return log == null;
+  }
+
+  public ChunkLog newChunkLog() {
+    return new ChunkLog(this);
+  }
+
+  public void mergeChunk(ChunkLog chunk) {
+    if (chunk == null) return;
+    chunk.mergeInto(this);
+  }
+
+  public boolean isCounterSaturated(Debug.Log.Level level, String counterKey) {
+    if (log == null || entryCountMaps == null) return true;
+    String counterName =
+        counterKey == null || counterKey.isEmpty() ? "MissingCounterName" : counterKey;
+    AtomicInteger count = entryCountMaps.get(level.getNumber()).get(counterName);
+    return count != null && count.get() >= MAX_MESSAGES_PER_COUNTER;
+  }
+
+  public boolean hasTooManyFailures() {
+    if (counterMaps == null) return false;
+    if (!counterMaps.get(LEVEL_FATAL.getNumber()).isEmpty()) {
+      return true;
+    }
+    return counterMaps.get(LEVEL_ERROR.getNumber()).size() > MAX_ERROR_COUNTERS_LIMIT;
   }
 
   public void addEntry(
       Debug.Log.Level level, String counter, String message, List<LogLocation.Location> locations) {
     if (log == null) return;
-    if (!locations.isEmpty()) {
+    if (locations != null && !locations.isEmpty()) {
       LogLocation.Location loc = locations.get(0);
       addEntry(level, counter, message, loc.getFile(), loc.getLineNumber());
     } else {
@@ -108,11 +156,29 @@ public class LogWrapper {
   }
 
   public void incrementInfoCounterBy(String counter, int incr) {
+    incrementCounterBy(LEVEL_INFO, counter, (long) incr);
+  }
+
+  public void incrementInfoCounterBy(String counter, long incr) {
     incrementCounterBy(LEVEL_INFO, counter, incr);
   }
 
   public void incrementWarningCounterBy(String counter, int incr) {
+    incrementCounterBy(LEVEL_WARNING, counter, (long) incr);
+  }
+
+  public void incrementWarningCounterBy(String counter, long incr) {
     incrementCounterBy(LEVEL_WARNING, counter, incr);
+  }
+
+  public void incrementCounterBy(Debug.Log.Level level, String counter, long incr) {
+    if (log == null) return;
+    ConcurrentHashMap<String, LongAdder> map = counterMaps.get(level.getNumber());
+    LongAdder adder = map.get(counter);
+    if (adder == null) {
+      adder = map.computeIfAbsent(counter, k -> new LongAdder());
+    }
+    adder.add(incr);
   }
 
   // Updates status, provides message and return a boolean indicating if everything was successful.
@@ -222,17 +288,6 @@ public class LogWrapper {
         + " warning(s)";
   }
 
-  private void incrementCounterBy(Debug.Log.Level level, String counter, int incr) {
-    if (log == null) return;
-    counterMaps
-        .get(level.getNumber())
-        .compute(
-            counter,
-            (k, v) -> {
-              return v == null ? incr : v + incr;
-            });
-  }
-
   private void refreshCounters() {
     log.clearLevelSummary();
     for (var level : Debug.Log.Level.values()) {
@@ -243,7 +298,7 @@ public class LogWrapper {
               .getOrDefault(level.name(), Debug.Log.CounterSet.getDefaultInstance())
               .toBuilder();
       for (var kv : counterMaps.get(level.getNumber()).entrySet()) {
-        cset.putCounters(kv.getKey(), kv.getValue());
+        cset.putCounters(kv.getKey(), kv.getValue().sum());
       }
       log.putLevelSummary(level.name(), cset.build());
     }
@@ -253,26 +308,43 @@ public class LogWrapper {
       Debug.Log.Level level, String counter, String message, String file, long lno) {
     if (log == null) return;
     String counterName = counter == null || counter.isEmpty() ? "MissingCounterName" : counter;
-    incrementCounterBy(level, counterName, 1);
+    incrementCounterBy(level, counterName, 1L);
 
-    var counterValue =
-        counterMaps
-            .get(level.getNumber())
-            .computeIfAbsent(
-                counterName,
-                v -> {
-                  return 0L;
-                });
-    if (counterValue <= MAX_MESSAGES_PER_COUNTER) {
-      // Log only up to certain full messages per counter. This can spam the log for WARNING msgs.
-      addEntryLocked(level, counterName, message, file, lno);
+    AtomicInteger storedCount = entryCountMaps.get(level.getNumber()).get(counterName);
+    if (storedCount != null && storedCount.get() >= MAX_MESSAGES_PER_COUNTER) {
+      return;
     }
+    // Log only up to certain full messages per counter. This can spam the log for WARNING msgs.
+    addEntryLocked(level, counterName, message, file, lno);
   }
 
   // Lock Note: This should only happen for a total of MAX_MESSAGES_PER_COUNTER x
   // MAX_ERROR_COUNTERS_LIMIT times.
   private synchronized void addEntryLocked(
       Debug.Log.Level level, String counter, String message, String file, long lno) {
+    appendEntryUnderLock(level, counter, message, file, lno);
+  }
+
+  synchronized void appendChunkEntriesLocked(List<ChunkLog.BufferedEntry> entries) {
+    if (log == null) return;
+    for (int i = 0; i < entries.size(); i++) {
+      ChunkLog.BufferedEntry e = entries.get(i);
+      appendEntryUnderLock(e.level, e.counter, e.message, e.file, e.lineNumber);
+    }
+  }
+
+  private void appendEntryUnderLock(
+      Debug.Log.Level level, String counter, String message, String file, long lno) {
+    ConcurrentHashMap<String, AtomicInteger> countMap = entryCountMaps.get(level.getNumber());
+    AtomicInteger count = countMap.get(counter);
+    if (count == null) {
+      count = countMap.computeIfAbsent(counter, k -> new AtomicInteger());
+    }
+    if (count.get() >= MAX_MESSAGES_PER_COUNTER) {
+      return;
+    }
+    count.incrementAndGet();
+
     Debug.Log.Entry.Builder e = log.addEntriesBuilder();
     e.setLevel(level);
     e.setUserMessage(message);
