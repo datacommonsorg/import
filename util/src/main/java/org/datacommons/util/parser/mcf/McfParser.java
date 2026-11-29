@@ -16,10 +16,14 @@ package org.datacommons.util;
 
 import static org.datacommons.proto.Mcf.ValueType.RESOLVED_REF;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.StringReader;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileSystems;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import org.apache.logging.log4j.LogManager;
@@ -32,31 +36,84 @@ import org.datacommons.proto.Mcf.McfGraph;
 // A parser for converting text in Instance or Template MCF format into the McfGraph proto.
 //
 // NOTE: Expects caller to set location file in LogWrapper.
-public class McfParser {
+public class McfParser implements AutoCloseable {
   private static final Logger logger = LogManager.getLogger(McfParser.class);
+  private static final int FILE_READER_BUFFER_BYTES = 256 * 1024;
+  private static final int CHUNK_READER_BUFFER_BYTES = 64 * 1024;
 
   static String IN_MEMORY_FILE_NAME = "InMemory";
 
-  private McfGraph.Builder graph;
+  private Mcf.McfType mcfType;
   private LogWrapper logCtx;
   private boolean isResolved;
   private String curEntity;
   private long lineNum = 0;
   private int curEntityLineIdx = 0;
-  private String prevEntity;
   private boolean finished = false;
   private String fileName;
-  private Iterator<String> lines;
+  private BufferedReader reader;
+
+  // Per-node mutable accumulator built in O(K) instead of O(K^2) proto rebuilds.
+  // Each value is either a single McfGraph.TypedValue (common case) or a
+  // HashSet<McfGraph.TypedValue> when a property has multiple distinct values.
+  private HashMap<String, Object> curProps;
+  private List<LogLocation.Location> curLocations;
+  private McfGraph pendingNode;
 
   // Create an McfParser instance based on type and a bool indicating whether the MCF is resolved
   // (DCIDs assigned).
   public static McfParser init(
       Mcf.McfType type, String fileName, boolean isResolved, LogWrapper logCtx) throws IOException {
+    BufferedReader reader =
+        new BufferedReader(
+            new InputStreamReader(new FileInputStream(fileName), StandardCharsets.UTF_8),
+            FILE_READER_BUFFER_BYTES);
+    return init(type, reader, Path.of(fileName).getFileName().toString(), 1L, isResolved, logCtx);
+  }
+
+  /**
+   * Creates an {@link McfParser} over a UTF-8 byte chunk starting at a 1-based line number.
+   *
+   * @param type INSTANCE_MCF or TEMPLATE_MCF
+   * @param fileName basename of the file for location/error reporting
+   * @param utf8Bytes chunk payload bytes (UTF-8)
+   * @param length valid byte length inside {@code utf8Bytes}
+   * @param startingLineNumber 1-based line number of the first line in this chunk
+   * @param isResolved whether the MCF is already resolved (forbids {@code l:} refs)
+   * @param logCtx log context (may be null or a {@link ChunkLog})
+   */
+  public static McfParser initFromChunk(
+      Mcf.McfType type,
+      String fileName,
+      byte[] utf8Bytes,
+      int length,
+      long startingLineNumber,
+      boolean isResolved,
+      LogWrapper logCtx) {
+    BufferedReader reader =
+        new BufferedReader(
+            new InputStreamReader(
+                new ByteArrayInputStream(utf8Bytes, 0, length), StandardCharsets.UTF_8),
+            CHUNK_READER_BUFFER_BYTES);
+    return init(type, reader, fileName, startingLineNumber, isResolved, logCtx);
+  }
+
+  /**
+   * Creates an {@link McfParser} over an existing {@link BufferedReader} starting at a 1-based line
+   * number.
+   */
+  public static McfParser init(
+      Mcf.McfType type,
+      BufferedReader reader,
+      String fileName,
+      long startingLineNumber,
+      boolean isResolved,
+      LogWrapper logCtx) {
     McfParser parser = init(type, isResolved);
     parser.logCtx = logCtx;
-    parser.lines =
-        Files.lines(FileSystems.getDefault().getPath(fileName), StandardCharsets.UTF_8).iterator();
-    parser.fileName = Path.of(fileName).getFileName().toString();
+    parser.reader = reader;
+    parser.fileName = fileName;
+    parser.lineNum = startingLineNumber - 1L;
     return parser;
   }
 
@@ -83,21 +140,32 @@ public class McfParser {
     return parseMcfFile(fileName, Mcf.McfType.TEMPLATE_MCF, false, logCtx);
   }
 
+  @Override
+  public void close() throws IOException {
+    if (reader != null) {
+      reader.close();
+      reader = null;
+    }
+  }
+
   public McfGraph parseNextNode() {
     if (finished) return null;
-    while (lines.hasNext()) {
-      String line = lines.next();
-      lineNum++;
-      parseLine(line);
-      McfGraph g = extractNode();
-      if (g != null) {
-        return McfUtil.mergeGraphs(Collections.singletonList(g));
+    try {
+      String line;
+      while (reader != null && (line = reader.readLine()) != null) {
+        lineNum++;
+        parseLine(line);
+        if (pendingNode != null) {
+          McfGraph g = pendingNode;
+          pendingNode = null;
+          return g;
+        }
       }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
     // End of file.
-    McfGraph g = finish();
-    if (g == null) return null;
-    return McfUtil.mergeGraphs(Collections.singletonList(g));
+    return finish();
   }
 
   // Parse a line of MCF file.
@@ -119,7 +187,10 @@ public class McfParser {
     } else if (line.startsWith("https:")) {
       prefixLen = 6;
     }
-    int colon = line.substring(prefixLen).indexOf(Vocabulary.REFERENCE_DELIMITER);
+    int colon =
+        prefixLen == 0
+            ? line.indexOf(Vocabulary.REFERENCE_DELIMITER)
+            : line.substring(prefixLen).indexOf(Vocabulary.REFERENCE_DELIMITER);
     if (colon < 1) {
       logError(
           "MCF_MalformedColonLessLine",
@@ -146,9 +217,12 @@ public class McfParser {
                 + "'");
         return;
       }
-      if (graph.getType() == Mcf.McfType.TEMPLATE_MCF) {
+      if (mcfType == Mcf.McfType.TEMPLATE_MCF) {
         LogCb logCb = getLogCb().setDetail(LogCb.VALUE_KEY, rhs);
         SchemaTerm term = parseSchemaTerm(rhs, logCb);
+        if (term == null) {
+          return;
+        }
         if (term.type != SchemaTerm.Type.ENTITY) {
           logError(
               "TMCF_MalformedEntity",
@@ -157,13 +231,19 @@ public class McfParser {
                   + "'");
           return;
         }
-      } else {
+      }
+
+      if (!curEntity.isEmpty()) {
+        pendingNode = buildCurrentNodeGraph();
+      }
+      curEntity = rhs;
+      curEntityLineIdx = 0;
+      curProps = new HashMap<>();
+      curLocations = new ArrayList<>(1);
+      if (mcfType != Mcf.McfType.TEMPLATE_MCF) {
         // New entity scope begins.
         parseNodeName(rhs);
       }
-      prevEntity = curEntity;
-      curEntity = rhs;
-      curEntityLineIdx = 0;
       addNodeLocation();
     } else {
       if (curEntity.isEmpty()) {
@@ -182,39 +262,44 @@ public class McfParser {
     assert !curEntity.isEmpty();
     assert curEntityLineIdx == 0;
 
-    McfGraph.PropertyValues.Builder pvs =
-        graph
-            .getNodesOrDefault(curEntity, McfGraph.PropertyValues.getDefaultInstance())
-            .toBuilder();
-    LogLocation.Location.Builder location = pvs.addLocationsBuilder();
-    location.setFile(fileName);
-    location.setLineNumber(lineNum);
-    graph.putNodes(curEntity, pvs.build());
+    curLocations.add(
+        LogLocation.Location.newBuilder().setFile(fileName).setLineNumber(lineNum).build());
   }
 
   private static McfParser init(Mcf.McfType type, boolean isResolved) {
     McfParser parser = new McfParser();
-    parser.graph = McfGraph.newBuilder();
-    parser.graph.setType(type);
+    parser.mcfType = type;
     parser.isResolved = isResolved;
     parser.curEntity = "";
-    parser.prevEntity = "";
     return parser;
   }
 
-  // Extracts and returns the previous full node, if any, as a single-node McfGraph proto. This is
-  // typically used to extract single-node graphs.
-  private McfGraph extractNode() throws IllegalArgumentException {
-    // If we are at the beginning or not at node boundary, nothing to extract.
-    if (prevEntity.length() == 0 || curEntityLineIdx != 0) {
-      return null;
+  @SuppressWarnings("unchecked")
+  private McfGraph buildCurrentNodeGraph() {
+    McfGraph.Builder result = McfGraph.newBuilder();
+    result.setType(mcfType);
+    if (curProps == null || curProps.isEmpty()) {
+      // Matches McfUtil.mergeGraphs(singletonList(g)) which omits nodes with 0 PVs.
+      return result.build();
     }
-    McfGraph.Builder node = McfGraph.newBuilder();
-    node.setType(graph.getType());
-    node.putNodes(prevEntity, graph.getNodesOrThrow(prevEntity));
-    graph.removeNodes(prevEntity);
-    prevEntity = "";
-    return node.build();
+    McfGraph.PropertyValues.Builder pvs = McfGraph.PropertyValues.newBuilder();
+    for (Map.Entry<String, Object> entry : curProps.entrySet()) {
+      Object val = entry.getValue();
+      McfGraph.Values.Builder valsBuilder = McfGraph.Values.newBuilder();
+      if (val instanceof McfGraph.TypedValue) {
+        valsBuilder.addTypedValues((McfGraph.TypedValue) val);
+      } else {
+        for (McfGraph.TypedValue tv : (HashSet<McfGraph.TypedValue>) val) {
+          valsBuilder.addTypedValues(tv);
+        }
+      }
+      pvs.putPvs(entry.getKey(), valsBuilder.build());
+    }
+    if (curLocations != null) {
+      pvs.addAllLocations(curLocations);
+    }
+    result.putNodes(curEntity, pvs.build());
+    return result.build();
   }
 
   // To be called after processing all lines of an MCF file (by calling parseLine()).
@@ -231,22 +316,30 @@ public class McfParser {
       logError(
           "MCF_MalformedNode", "Found a 'Node' without properties :: node: '" + curEntity + "'");
     }
-    return graph.build();
+    McfGraph g = buildCurrentNodeGraph();
+    curProps = null;
+    curLocations = null;
+    return g;
   }
 
   private static McfGraph parseMcfString(
       String mcfString, Mcf.McfType type, boolean isResolved, LogWrapper logCtx) {
-    McfParser parser = McfParser.init(type, isResolved);
-    parser.fileName = IN_MEMORY_FILE_NAME;
-    parser.logCtx = logCtx;
-    parser.lines = Arrays.asList(mcfString.split("\\r?\\n")).iterator();
+    McfParser parser =
+        init(
+            type,
+            new BufferedReader(new StringReader(mcfString)),
+            IN_MEMORY_FILE_NAME,
+            1L,
+            isResolved,
+            logCtx);
     return parser.parseLines();
   }
 
   private static McfGraph parseMcfFile(
       String fileName, Mcf.McfType type, boolean isResolved, LogWrapper logCtx) throws IOException {
-    McfParser parser = McfParser.init(type, fileName, isResolved, logCtx);
-    return parser.parseLines();
+    try (McfParser parser = McfParser.init(type, fileName, isResolved, logCtx)) {
+      return parser.parseLines();
+    }
   }
 
   private McfGraph parseLines() {
@@ -260,30 +353,86 @@ public class McfParser {
 
   private void parseNodeName(String node) {
     if (Vocabulary.isGlobalReference(node)) {
-      String prop = Vocabulary.DCID;
-      McfGraph.PropertyValues.Builder pvs =
-          graph.getNodesOrDefault(node, McfGraph.PropertyValues.getDefaultInstance()).toBuilder();
-      McfGraph.Values.Builder vals =
-          pvs.getPvsOrDefault(prop, McfGraph.Values.getDefaultInstance()).toBuilder();
-      McfGraph.TypedValue.Builder tval = vals.addTypedValuesBuilder();
-      tval.setValue(node.substring(node.indexOf(Vocabulary.REFERENCE_DELIMITER) + 1));
-      tval.setType(Mcf.ValueType.TEXT);
-      pvs.putPvs(prop, vals.build());
-      graph.putNodes(node, pvs.build());
+      McfGraph.TypedValue tval =
+          McfGraph.TypedValue.newBuilder()
+              .setValue(node.substring(node.indexOf(Vocabulary.REFERENCE_DELIMITER) + 1))
+              .setType(Mcf.ValueType.TEXT)
+              .build();
+      addTypedValueToCurProps(Vocabulary.DCID, tval);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private void addTypedValueToCurProps(String prop, McfGraph.TypedValue tv) {
+    Object existing = curProps.get(prop);
+    if (existing == null) {
+      curProps.put(prop, tv);
+    } else if (existing instanceof McfGraph.TypedValue) {
+      if (!existing.equals(tv)) {
+        HashSet<McfGraph.TypedValue> set = new HashSet<>(4);
+        set.add((McfGraph.TypedValue) existing);
+        set.add(tv);
+        curProps.put(prop, set);
+      }
+    } else {
+      ((HashSet<McfGraph.TypedValue>) existing).add(tv);
+    }
+  }
+
+  private static boolean isSimpleSingleMcfValue(String values) {
+    int len = values.length();
+    if (len == 0) return false;
+    char first = values.charAt(0);
+    if (first == '"') {
+      if (len < 2 || values.charAt(len - 1) != '"') {
+        return false;
+      }
+      for (int i = 1; i < len - 1; i++) {
+        char c = values.charAt(i);
+        if (c == '"' || c == '\\' || c == '\n') {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (int i = 0; i < len; i++) {
+      char c = values.charAt(i);
+      if (c == Vocabulary.VALUE_SEPARATOR || c == '"' || c == '\\' || c == '\n') {
+        return false;
+      }
+    }
+    return true;
   }
 
   private void parseValues(String prop, String values) {
     if (prop.isEmpty() || values.isEmpty()) return;
 
-    McfGraph.PropertyValues.Builder pvs =
-        graph
-            .getNodesOrDefault(curEntity, McfGraph.PropertyValues.getDefaultInstance())
-            .toBuilder();
-    McfGraph.Values.Builder vals =
-        pvs.getPvsOrDefault(prop, McfGraph.Values.getDefaultInstance()).toBuilder();
-    if (prop.equals(Vocabulary.DCID) && Vocabulary.isGlobalReference(curEntity)) {
-      vals.clearTypedValues();
+    boolean clearExplicitDcid =
+        prop.equals(Vocabulary.DCID) && Vocabulary.isGlobalReference(curEntity);
+
+    // Fast path for the common single-value property line (no comma, escapes, or complex quotes).
+    if (isSimpleSingleMcfValue(values)) {
+      boolean needsLogCb =
+          mcfType == Mcf.McfType.TEMPLATE_MCF
+              || values.charAt(0) == '['
+              || (values.charAt(0) == '"' && Vocabulary.isReferenceProperty(prop))
+              || (isResolved && values.startsWith(Vocabulary.INTERNAL_REF_PREFIX));
+      LogCb logCb =
+          needsLogCb
+              ? getLogCb()
+                  .setDetail(LogCb.PROP_KEY, prop)
+                  .setDetail(LogCb.VALUE_KEY, values)
+                  .setDetail(LogCb.NODE_KEY, curEntity)
+              : null;
+      McfGraph.TypedValue.Builder newTypedValue =
+          parseTypedValue(mcfType, isResolved, prop, values, logCb);
+      if (newTypedValue != null) {
+        if (clearExplicitDcid) {
+          curProps.remove(prop);
+        }
+        addTypedValueToCurProps(prop, newTypedValue.build());
+      }
+      return;
     }
 
     StringUtil.SplitAndStripArg ssArg = new StringUtil.SplitAndStripArg();
@@ -299,18 +448,19 @@ public class McfParser {
             .setCounterSuffix(prop);
     List<String> fields = StringUtil.splitAndStripWithQuoteEscape(values, ssArg, logCb);
     logCb.setCounterSuffix("");
+    boolean cleared = false;
     for (String field : fields) {
       logCb.setDetail(LogCb.VALUE_KEY, field);
       McfGraph.TypedValue.Builder newTypedValue =
-          parseTypedValue(graph.getType(), isResolved, prop, field, logCb);
+          parseTypedValue(mcfType, isResolved, prop, field, logCb);
       if (newTypedValue != null) {
-        vals.addTypedValues(newTypedValue.build());
+        if (clearExplicitDcid && !cleared) {
+          curProps.remove(prop);
+          cleared = true;
+        }
+        addTypedValueToCurProps(prop, newTypedValue.build());
       }
     }
-    if (vals.getTypedValuesCount() > 0) {
-      pvs.putPvs(prop, vals.build());
-    }
-    graph.putNodes(curEntity, pvs.build());
   }
 
   private void logError(String counter, String message) {
