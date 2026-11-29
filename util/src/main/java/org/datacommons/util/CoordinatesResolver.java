@@ -50,6 +50,7 @@ final class CoordinatesResolver {
               .build();
       ResolveResponse response = client.resolve(request);
       populateResolvedCandidates(response);
+      resolveCoordinates.clear();
     }
   }
 
@@ -86,7 +87,7 @@ final class CoordinatesResolver {
         double lng = optLng.get();
 
         if (!Double.isNaN(lat) && !Double.isNaN(lng)) {
-          return Optional.of(String.format("%s#%s", lat, lng));
+          return Optional.of(lat + "#" + lng);
         }
       }
     }
