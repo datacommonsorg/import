@@ -86,6 +86,10 @@ public class ChunkLog extends LogWrapper {
     return noOp;
   }
 
+  LogWrapper getParent() {
+    return parent;
+  }
+
   private boolean shouldForwardToParent(String counter) {
     return parent != null
         && (merged || (counter != null && counter.startsWith(EXISTENCE_COUNTER_PREFIX)));

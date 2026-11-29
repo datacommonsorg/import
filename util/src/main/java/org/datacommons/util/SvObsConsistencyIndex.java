@@ -621,11 +621,8 @@ public final class SvObsConsistencyIndex implements Closeable {
 
   private static void incrementErrorCounterRemaining(
       LogWrapper log, String counter, long remaining) {
-    // Integration note: once LogWrapper exposes public incrementCounterBy(Level, String, long),
-    // this loop can be replaced with: log.incrementCounterBy(Level.LEVEL_ERROR, counter,
-    // remaining);
-    for (long i = 0; i < remaining; i++) {
-      log.addEntry(Level.LEVEL_ERROR, counter, "", "", -1);
+    if (log != null && remaining > 0L) {
+      log.incrementCounterBy(Level.LEVEL_ERROR, counter, remaining);
     }
   }
 

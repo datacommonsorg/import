@@ -16,8 +16,8 @@ package org.datacommons.tool;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import org.datacommons.proto.Mcf;
+import org.datacommons.util.ChunkStats;
 import org.datacommons.util.LogWrapper;
 import org.datacommons.util.StatChecker;
 
@@ -25,21 +25,11 @@ import org.datacommons.util.StatChecker;
  * Integration seam between the parallel Reader -> Workers -> Ordered Committer pipeline and {@link
  * StatChecker}.
  *
- * <p>Currently delegates to {@link StatChecker#extractStatsFromGraph(Mcf.McfGraph)} and {@link
- * StatChecker#checkSvObsInGraph(Mcf.McfGraph)} strictly in input order on the committer thread.
- *
- * <p>Designed for drop-in hookup with chunked/spilled {@link StatChecker} APIs:
- *
- * <ol>
- *   <li>{@link #configureSpillDirectory(Path)} -> call {@code statChecker.setSpillDirectory(dir)}.
- *   <li>{@link ChunkAccumulator} -> hold {@code StatChecker.ChunkStats} created via {@code
- *       statChecker.newChunkStats()}, calling {@code chunkStats.addRow(...)} directly on workers
- *       without retaining {@link Mcf.McfGraph}s.
- *   <li>{@link #commitChunk(ChunkAccumulator, LogWrapper)} -> call {@code
- *       statChecker.mergeChunk(acc.chunkStats, logCtx)} on the committer.
- *   <li>{@link #finalizeConsistencyCheck(LogWrapper)} -> call {@code
- *       statChecker.finalizeConsistencyCheck(logCtx)} and return its adjustments.
- * </ol>
+ * <p>Delegates worker-local row extraction to {@link ChunkStats} (created via {@link
+ * StatChecker#newChunkStats()}) without retaining {@link Mcf.McfGraph}s across chunks, merges
+ * chunks strictly in input order via {@link StatChecker#mergeChunk(ChunkStats, LogWrapper)}, and
+ * finalizes any spilled SVObs consistency partitions via {@link
+ * StatChecker#finalizeConsistencyCheck(LogWrapper)}.
  */
 final class StatsBridge {
   private final StatChecker statChecker;
@@ -53,43 +43,40 @@ final class StatsBridge {
   }
 
   void configureSpillDirectory(Path spillParentDir) {
-    // Hook: if (statChecker != null) statChecker.setSpillDirectory(spillParentDir);
+    if (statChecker != null) {
+      statChecker.setSpillDirectory(spillParentDir);
+    }
   }
 
   /** Creates a worker-local accumulator for one chunk. */
   ChunkAccumulator newChunkAccumulator() {
-    return new ChunkAccumulator(statChecker != null);
+    return new ChunkAccumulator(statChecker != null ? statChecker.newChunkStats() : null);
   }
 
   /**
    * Commits one chunk's stats strictly in input order on the committer thread, returning exact
-   * success counts for rows in this chunk.
+   * success counts for rows in this chunk (before any retroactive spill deductions returned by
+   * {@link #finalizeConsistencyCheck(LogWrapper)}).
    */
   RowSuccessCounts commitChunk(ChunkAccumulator acc, LogWrapper logCtx) {
     if (acc == null) {
       return RowSuccessCounts.ZERO;
     }
-    if (statChecker == null) {
+    if (statChecker == null || acc.chunkStats == null) {
       return new RowSuccessCounts(acc.fastRowSuccesses, acc.fastNodeSuccesses, acc.fastPvSuccesses);
     }
 
+    ChunkStats cs = acc.chunkStats;
+    boolean[] rowPassed = statChecker.mergeChunk(cs, logCtx);
     long rowSuccesses = 0;
     long nodeSuccesses = 0;
     long pvSuccesses = 0;
-    ArrayList<RowStatInput> rows = acc.rows;
-    if (rows != null) {
-      for (int i = 0; i < rows.size(); i++) {
-        RowStatInput r = rows.get(i);
-        boolean consistencyOk = true;
-        if (r.graph != null) {
-          statChecker.extractStatsFromGraph(r.graph);
-          consistencyOk = statChecker.checkSvObsInGraph(r.graph);
-        }
-        if (r.mcfChecksPassed && consistencyOk) {
-          rowSuccesses++;
-          nodeSuccesses += r.nodeCount;
-          pvSuccesses += r.pvCount;
-        }
+    int numRows = cs.getRowCount();
+    for (int r = 0; r < numRows; r++) {
+      if (cs.getRowMcfPassed(r) && rowPassed[r]) {
+        rowSuccesses++;
+        nodeSuccesses += cs.getRowNodeCount(r);
+        pvSuccesses += cs.getRowPvCount(r);
       }
     }
     return new RowSuccessCounts(rowSuccesses, nodeSuccesses, pvSuccesses);
@@ -101,7 +88,7 @@ final class StatsBridge {
       return;
     }
     statChecker.extractStatsFromGraph(graph);
-    statChecker.checkSvObsInGraph(graph);
+    statChecker.checkSvObsInGraph(graph, /* trackRowSuccessAdjustment= */ false);
   }
 
   /**
@@ -109,20 +96,25 @@ final class StatsBridge {
    * processed.
    */
   ConsistencyAdjustments finalizeConsistencyCheck(LogWrapper logCtx) throws IOException {
-    // Hook: delegate to statChecker.finalizeConsistencyCheck(logCtx).
-    return ConsistencyAdjustments.ZERO;
+    if (statChecker == null) {
+      return ConsistencyAdjustments.ZERO;
+    }
+    StatChecker.ConsistencyAdjustments adj = statChecker.finalizeConsistencyCheck(logCtx);
+    if (adj == null) {
+      return ConsistencyAdjustments.ZERO;
+    }
+    return new ConsistencyAdjustments(
+        adj.failedRows, adj.failedNodes, adj.failedPvs, adj.inconsistentObsCount);
   }
 
   static final class ChunkAccumulator {
-    private final boolean statsEnabled;
-    private ArrayList<RowStatInput> rows;
+    private final ChunkStats chunkStats;
     private long fastRowSuccesses;
     private long fastNodeSuccesses;
     private long fastPvSuccesses;
 
-    ChunkAccumulator(boolean statsEnabled) {
-      this.statsEnabled = statsEnabled;
-      this.rows = statsEnabled ? new ArrayList<>() : null;
+    ChunkAccumulator(ChunkStats chunkStats) {
+      this.chunkStats = chunkStats;
     }
 
     void addRow(
@@ -132,7 +124,7 @@ final class StatsBridge {
         boolean mcfChecksPassed,
         int nodeCount,
         int pvCount) {
-      if (!statsEnabled) {
+      if (chunkStats == null) {
         if (mcfChecksPassed) {
           fastRowSuccesses++;
           fastNodeSuccesses += nodeCount;
@@ -140,9 +132,7 @@ final class StatsBridge {
         }
         return;
       }
-      Mcf.McfGraph graphToKeep =
-          resolvedGraph != null && resolvedGraph.getNodesCount() > 0 ? resolvedGraph : null;
-      rows.add(new RowStatInput(graphToKeep, mcfChecksPassed, nodeCount, pvCount));
+      chunkStats.addRow(resolvedGraph, fileName, lineNumber, mcfChecksPassed, nodeCount, pvCount);
     }
 
     /** Marks a previously added row as failed when a deferred StatVarState check fails. */
@@ -150,27 +140,13 @@ final class StatsBridge {
       if (!wasPreviouslyPassed) {
         return;
       }
-      if (!statsEnabled) {
+      if (chunkStats == null) {
         fastRowSuccesses--;
         fastNodeSuccesses -= nodeCount;
         fastPvSuccesses -= pvCount;
-      } else if (rows != null && rowIndex >= 0 && rowIndex < rows.size()) {
-        rows.get(rowIndex).mcfChecksPassed = false;
+      } else {
+        chunkStats.markRowMcfFailed(rowIndex);
       }
-    }
-  }
-
-  private static final class RowStatInput {
-    final Mcf.McfGraph graph;
-    boolean mcfChecksPassed;
-    final int nodeCount;
-    final int pvCount;
-
-    RowStatInput(Mcf.McfGraph graph, boolean mcfChecksPassed, int nodeCount, int pvCount) {
-      this.graph = graph;
-      this.mcfChecksPassed = mcfChecksPassed;
-      this.nodeCount = nodeCount;
-      this.pvCount = pvCount;
     }
   }
 

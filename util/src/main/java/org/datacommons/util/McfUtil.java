@@ -266,6 +266,20 @@ public class McfUtil {
     return result.toString();
   }
 
+  public static void serializeMcfNode(
+      String sentinel,
+      String nodeId,
+      Mcf.McfGraph.PropertyValues node,
+      Appendable out,
+      boolean sort)
+      throws IOException {
+    if (out instanceof StringBuilder) {
+      serializeMcfNodeToBuilder(sentinel, nodeId, node, (StringBuilder) out, sort);
+      return;
+    }
+    serializeMcfNodeToAppendable(sentinel, nodeId, node, out, sort);
+  }
+
   public static String getPropVal(Mcf.McfGraph.PropertyValues node, String property) {
     Mcf.McfGraph.Values vals = node.getPvsOrDefault(property, null);
     if (vals != null && vals.getTypedValuesCount() > 0) {

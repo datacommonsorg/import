@@ -68,6 +68,8 @@ public class Processor {
     long startTimeMillis = System.currentTimeMillis();
     Processor processor =
         new Processor(args, csvChunkBytes, mcfChunkBytes, mcfStreamThresholdBytes);
+    StatsBridge.ConsistencyAdjustments consistencyAdj = StatsBridge.ConsistencyAdjustments.ZERO;
+    boolean tableCountersEmitted = false;
     try {
       try {
         // Load instance MCF / JSON-LD files (parallel chunked or 2-pass streaming for large MCFs).
@@ -136,16 +138,13 @@ public class Processor {
         }
 
         // Finalize any deferred/spilled consistency checks.
-        StatsBridge.ConsistencyAdjustments adj =
-            processor.statsBridge.finalizeConsistencyCheck(processor.logCtx);
-        if (adj.failedRows != 0) {
-          processor.logCtx.incrementInfoCounterBy("NumRowSuccesses", -adj.failedRows);
+        consistencyAdj = processor.statsBridge.finalizeConsistencyCheck(processor.logCtx);
+        if (processor.tableProcessor.hasCompletedAnyCsv()) {
+          processor.emitTableSuccessCounters(consistencyAdj);
+          tableCountersEmitted = true;
         }
-        if (adj.failedNodes != 0) {
-          processor.logCtx.incrementInfoCounterBy("NumNodeSuccesses", -adj.failedNodes);
-        }
-        if (adj.failedPvs != 0) {
-          processor.logCtx.incrementInfoCounterBy("NumPVSuccesses", -adj.failedPvs);
+        if (consistencyAdj.inconsistentObsCount > 0 && processor.logCtx.hasTooManyFailures()) {
+          throw new DCTooManyFailuresException("encountered too many failures");
         }
 
         // We've been adding stats to statChecker all along, now do the actual check.
@@ -165,6 +164,9 @@ public class Processor {
         processor.logCtx.setRuntimeMetadata(runtimeMetadata);
       }
 
+      if (!tableCountersEmitted && processor.tableProcessor.hasCompletedAnyCsv()) {
+        processor.emitTableSuccessCounters(consistencyAdj);
+      }
       if (args.fileGroup instanceof McfFileGroup) {
         McfFileGroup mcfGroup = (McfFileGroup) args.fileGroup;
         if (mcfGroup.getMcfs() != null && !mcfGroup.getMcfs().isEmpty()) {
@@ -172,6 +174,9 @@ public class Processor {
               processor.numMcfNodeSuccesses + processor.mcfProcessor.getNumMcfNodeSuccesses();
           processor.logCtx.incrementInfoCounterBy("NumNodeSuccesses", totalMcfSuccesses);
         }
+      }
+      if (processor.existenceChecker != null) {
+        processor.existenceChecker.flushCounters();
       }
       processor.logCtx.persistLog();
       if (args.generateSummaryReport) {
@@ -208,7 +213,7 @@ public class Processor {
 
     // we initialize an httpClient regardless of args.doExistenceChecks
     // because other features might still make API calls
-    this.httpClient = HttpClient.newHttpClient();
+    this.httpClient = ApiHelper.newDefaultHttpClient();
     if (args.doExistenceChecks) {
       existenceChecker = new ExistenceChecker(this.httpClient, args.verbose, logCtx);
     }
@@ -253,6 +258,9 @@ public class Processor {
 
   private void shutdown() {
     closeExistenceChecker();
+    if (statChecker != null) {
+      statChecker.close();
+    }
     execService.shutdown();
     try {
       if (!execService.awaitTermination(5, TimeUnit.SECONDS)) {
@@ -265,7 +273,18 @@ public class Processor {
   }
 
   private void closeExistenceChecker() {
-    // Hook: close async ExistenceChecker dispatcher if applicable.
+    if (existenceChecker != null) {
+      existenceChecker.close();
+    }
+  }
+
+  private void emitTableSuccessCounters(StatsBridge.ConsistencyAdjustments adj) {
+    long finalRowSuccesses = tableProcessor.getTotalRowSuccesses() - adj.failedRows;
+    long finalNodeSuccesses = tableProcessor.getTotalNodeSuccesses() - adj.failedNodes;
+    long finalPvSuccesses = tableProcessor.getTotalPvSuccesses() - adj.failedPvs;
+    logCtx.incrementInfoCounterBy("NumRowSuccesses", finalRowSuccesses);
+    logCtx.incrementInfoCounterBy("NumNodeSuccesses", finalNodeSuccesses);
+    logCtx.incrementInfoCounterBy("NumPVSuccesses", finalPvSuccesses);
   }
 
   private void processInstanceNodes()
@@ -324,9 +343,7 @@ public class Processor {
 
   private void processLoadedGraph(Mcf.McfGraph n, Mcf.McfType type)
       throws IOException, InterruptedException {
-    n =
-        McfMutator.mutate(
-            n.toBuilder(), logCtx, /* isBaseDc= */ true, /* generateFallbacks= */ false);
+    n = McfMutator.mutateIfNeeded(n, logCtx, /* isBaseDc= */ true, /* generateFallbacks= */ false);
 
     if (idResolver != null && type == Mcf.McfType.INSTANCE_MCF) {
       idResolver.addLocalGraph(n);

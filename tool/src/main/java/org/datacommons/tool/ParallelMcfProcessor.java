@@ -157,9 +157,8 @@ final class ParallelMcfProcessor {
   // ---- Mutator seam for fast-path wiring ----
 
   private Mcf.McfGraph mutateGraph(Mcf.McfGraph parsed, LogWrapper log) {
-    // Fast-path hook: swap to McfMutator.mutate(McfGraph, ...) overload when available.
-    return McfMutator.mutate(
-        parsed.toBuilder(), log, /* isBaseDc= */ true, /* generateFallbacks= */ false);
+    return McfMutator.mutateIfNeeded(
+        parsed, log, /* isBaseDc= */ true, /* generateFallbacks= */ false);
   }
 
   /**
@@ -950,7 +949,8 @@ final class ParallelMcfProcessor {
 
   private static boolean hasStatProps(Mcf.McfGraph.PropertyValues pvs) {
     return pvs.containsPvs(Vocabulary.VARIABLE_MEASURED)
-        || pvs.containsPvs(Vocabulary.OBSERVATION_ABOUT);
+        || pvs.containsPvs(Vocabulary.OBSERVATION_ABOUT)
+        || McfUtil.isSvObWithNumberValue(pvs);
   }
 
   private static boolean hasAnyStatProps(Mcf.McfGraph graph) {

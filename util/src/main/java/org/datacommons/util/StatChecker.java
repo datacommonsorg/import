@@ -354,17 +354,31 @@ public class StatChecker implements Closeable {
   // Given a graph, for each node that is a statVarObservation node with a number value, check for
   // any value inconsistencies. Return false if there are any svObsValueInconsistencies found.
   public synchronized boolean checkSvObsInGraph(McfGraph graph) {
+    return checkSvObsInGraph(graph, true);
+  }
+
+  /**
+   * Checks SVObs value consistency for all numeric StatVarObservation nodes in {@code graph}.
+   *
+   * @param trackRowSuccessAdjustment {@code true} for CSV row graphs whose success counts should be
+   *     retroactively adjusted if spilled consistency checks fail; {@code false} for standalone
+   *     instance MCF graphs whose success counts are not gated on consistency checks.
+   */
+  public synchronized boolean checkSvObsInGraph(McfGraph graph, boolean trackRowSuccessAdjustment) {
     boolean success = true;
     long rowSeq = nextRowSeq++;
-    int nodeCount = graph.getNodesCount();
+    int nodeCount = trackRowSuccessAdjustment ? graph.getNodesCount() : 0;
     int pvCount = 0;
-    for (McfGraph.PropertyValues node : graph.getNodesMap().values()) {
-      pvCount += node.getPvsCount();
+    if (trackRowSuccessAdjustment) {
+      for (McfGraph.PropertyValues node : graph.getNodesMap().values()) {
+        pvCount += node.getPvsCount();
+      }
     }
     for (Map.Entry<String, McfGraph.PropertyValues> node : graph.getNodesMap().entrySet()) {
       if (isSvObWithNumberValueFast(node.getValue())) {
         boolean nodeOk =
-            checkSvObsValueInconsistency(node.getValue(), rowSeq, nodeCount, pvCount, success);
+            checkSvObsValueInconsistency(
+                node.getValue(), rowSeq, nodeCount, pvCount, trackRowSuccessAdjustment && success);
         success &= nodeOk;
       }
     }
@@ -470,14 +484,8 @@ public class StatChecker implements Closeable {
   }
 
   private static void incrementWarningLong(LogWrapper log, String counter, long total) {
-    if (total <= 0) {
-      return;
-    }
-    long rem = total;
-    while (rem > 0) {
-      int step = (int) Math.min(Integer.MAX_VALUE, rem);
-      log.incrementWarningCounterBy(counter, step);
-      rem -= step;
+    if (log != null && total > 0L) {
+      log.incrementWarningCounterBy(counter, total);
     }
   }
 

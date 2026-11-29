@@ -68,16 +68,17 @@ public class ExistenceChecker implements AutoCloseable {
   private static final String MSG_MISSING_TRIPLE = "Failed triple existence check";
   private static final String MSG_FAILED_DC_CALL = "Failed DC Call";
 
-  private static final long DEFAULT_LINGER_MILLIS = 50L;
+  // Disabled by default (0ms) so full batches dispatch asynchronously as soon as they reach
+  // DC_CALL_BATCH_LIMIT without fragmenting small/slow batches or racing with persistLog() when a
+  // phase does not call drainRemoteCalls(). Override via -Ddc.import.existenceLingerMs=N if needed.
+  private static final String EXISTENCE_LINGER_MS_PROP = "dc.import.existenceLingerMs";
+  private static final long DEFAULT_LINGER_MILLIS = 0L;
   private static final long EXECUTOR_KEEP_ALIVE_SECONDS = 15L;
   private static final int MAX_CONSECUTIVE_INDIVIDUAL_FAILURES = 3;
 
   // Batching thresholds. Allow tests to set these.
   public static int DC_CALL_BATCH_LIMIT = 1000;
   public static int MAX_PENDING_CALLS = 100000;
-
-  // Optional MethodHandle to LogWrapper.incrementCounterBy(Level, String, long) when available.
-  private static final MethodHandle LOG_INCREMENT_COUNTER_LONG = findIncrementCounterLongHandle();
 
   private final HttpClient httpClient;
   private final boolean verbose;
@@ -127,7 +128,19 @@ public class ExistenceChecker implements AutoCloseable {
         logCtx,
         /* batchLimitOverride= */ -1,
         ApiHelper.getConfiguredApiConcurrency(),
-        DEFAULT_LINGER_MILLIS);
+        getConfiguredLingerMillis());
+  }
+
+  private static long getConfiguredLingerMillis() {
+    String raw = System.getProperty(EXISTENCE_LINGER_MS_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_LINGER_MILLIS;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(raw.trim()));
+    } catch (NumberFormatException e) {
+      return DEFAULT_LINGER_MILLIS;
+    }
   }
 
   ExistenceChecker(
@@ -279,7 +292,9 @@ public class ExistenceChecker implements AutoCloseable {
       long delta = current - flushedNumChecks;
       if (delta > 0L) {
         flushedNumChecks = current;
-        flushLongCounter(logCtx, Debug.Log.Level.LEVEL_INFO, COUNTER_NUM_CHECKS, delta);
+        if (logCtx != null) {
+          logCtx.incrementInfoCounterBy(COUNTER_NUM_CHECKS, delta);
+        }
       }
     }
   }
@@ -339,43 +354,13 @@ public class ExistenceChecker implements AutoCloseable {
     return LogCbExtractor.isAvailable();
   }
 
-  /**
-   * Adds a {@code long} counter delta into {@code targetLog} without int32 overflow. Uses {@code
-   * LogWrapper.incrementCounterBy(Level, String, long)} when available, otherwise flushes in {@link
-   * Integer#MAX_VALUE} chunks for INFO/WARNING or saturated {@code addEntry} increments.
-   */
+  /** Adds a {@code long} counter delta into {@code targetLog} without int32 overflow. */
   static void flushLongCounter(
       LogWrapper targetLog, Debug.Log.Level level, String counter, long delta) {
     if (targetLog == null || delta <= 0L) {
       return;
     }
-    if (LOG_INCREMENT_COUNTER_LONG != null) {
-      try {
-        LOG_INCREMENT_COUNTER_LONG.invokeExact(targetLog, level, counter, delta);
-        return;
-      } catch (Throwable t) {
-        logger.warn("Falling back from long counter MethodHandle for {}", counter, t);
-      }
-    }
-    if (level == Debug.Log.Level.LEVEL_INFO) {
-      long remaining = delta;
-      while (remaining > 0L) {
-        int chunk = (int) Math.min(remaining, Integer.MAX_VALUE);
-        targetLog.incrementInfoCounterBy(counter, chunk);
-        remaining -= chunk;
-      }
-    } else if (level == Debug.Log.Level.LEVEL_WARNING) {
-      long remaining = delta;
-      while (remaining > 0L) {
-        int chunk = (int) Math.min(remaining, Integer.MAX_VALUE);
-        targetLog.incrementWarningCounterBy(counter, chunk);
-        remaining -= chunk;
-      }
-    } else {
-      for (long i = 0L; i < delta; i++) {
-        targetLog.addEntry(level, counter, "", "", -1L);
-      }
-    }
+    targetLog.incrementCounterBy(level, counter, delta);
   }
 
   private int effectiveBatchLimit() {
@@ -435,7 +420,7 @@ public class ExistenceChecker implements AutoCloseable {
 
     // Likely first occurrence of this subject: build and populate SubjectEntry before publishing.
     SubjectEntry candidate = new SubjectEntry();
-    candidate.addPending(obj, logCb);
+    candidate.addPending(obj, logCb, this.logCtx);
 
     SubjectEntry raced = tracker.activeSubjects.putIfAbsent(sub, candidate);
     if (raced != null) {
@@ -455,7 +440,7 @@ public class ExistenceChecker implements AutoCloseable {
     List<V2NodeResponse.NodeInfo> resolvedArcs = null;
     synchronized (entry) {
       if (!entry.resolved) {
-        entry.addPending(obj, logCb);
+        entry.addPending(obj, logCb, this.logCtx);
         return true;
       }
       resolvedFailed = entry.failed;
@@ -943,7 +928,7 @@ public class ExistenceChecker implements AutoCloseable {
       return;
     }
     if (LogCbExtractor.isAvailable() && logCb.getClass() == LogCb.class) {
-      BucketKey key = LogCbExtractor.extractBucketKey(logCb);
+      BucketKey key = LogCbExtractor.extractBucketKey(logCb, this.logCtx);
       if (key.targetLog == null) {
         return;
       }
@@ -1112,18 +1097,6 @@ public class ExistenceChecker implements AutoCloseable {
     return s + "," + p + "," + o;
   }
 
-  private static MethodHandle findIncrementCounterLongHandle() {
-    try {
-      return MethodHandles.publicLookup()
-          .findVirtual(
-              LogWrapper.class,
-              "incrementCounterBy",
-              MethodType.methodType(void.class, Debug.Log.Level.class, String.class, long.class));
-    } catch (NoSuchMethodException | IllegalAccessException e) {
-      return null;
-    }
-  }
-
   // Per-predicate queue and active subject map.
   private static final class PredicateTracker {
     final String predicate;
@@ -1205,7 +1178,7 @@ public class ExistenceChecker implements AutoCloseable {
     // Lazy map for triple checks (!obj.isEmpty()).
     Map<String, ObjPending> tripleObjPending = null;
 
-    void addPending(String obj, LogCb logCb) {
+    void addPending(String obj, LogCb logCb, LogWrapper defaultLog) {
       ObjPending pending;
       if (obj.isEmpty()) {
         if (emptyObjPending == null) {
@@ -1218,7 +1191,7 @@ public class ExistenceChecker implements AutoCloseable {
         }
         pending = tripleObjPending.computeIfAbsent(obj, k -> new ObjPending());
       }
-      pending.record(logCb);
+      pending.record(logCb, defaultLog);
     }
   }
 
@@ -1229,7 +1202,7 @@ public class ExistenceChecker implements AutoCloseable {
     Map<BucketKey, NotificationBucket> extraBuckets = null;
     List<LogCb> customSubclassCbs = null;
 
-    void record(LogCb logCb) {
+    void record(LogCb logCb, LogWrapper defaultLog) {
       if (logCb == null) {
         return;
       }
@@ -1241,7 +1214,7 @@ public class ExistenceChecker implements AutoCloseable {
         return;
       }
 
-      BucketKey key = LogCbExtractor.extractBucketKey(logCb);
+      BucketKey key = LogCbExtractor.extractBucketKey(logCb, defaultLog);
       NotificationBucket bucket = getOrCreateBucket(key);
       bucket.count++;
       if (bucket.exemplars.size() < LogWrapper.MAX_MESSAGES_PER_COUNTER) {
@@ -1393,9 +1366,16 @@ public class ExistenceChecker implements AutoCloseable {
       return AVAILABLE;
     }
 
-    static BucketKey extractBucketKey(LogCb logCb) {
+    static BucketKey extractBucketKey(LogCb logCb, LogWrapper defaultLog) {
       try {
         LogWrapper targetLog = (LogWrapper) LOG_CTX_GETTER.invokeExact(logCb);
+        if (targetLog instanceof ChunkLog chunkLog) {
+          // Always route async/deferred existence results to the thread-safe parent/global
+          // LogWrapper so background HTTP threads never touch worker-local ChunkLog buffers and
+          // pending buckets deduplicate globally across chunks.
+          LogWrapper parent = chunkLog.getParent();
+          targetLog = parent != null ? parent : defaultLog;
+        }
         Debug.Log.Level level = (Debug.Log.Level) LOG_LEVEL_GETTER.invokeExact(logCb);
         String prefix = (String) COUNTER_PREFIX_GETTER.invokeExact(logCb);
         String suffix = (String) COUNTER_SUFFIX_GETTER.invokeExact(logCb);

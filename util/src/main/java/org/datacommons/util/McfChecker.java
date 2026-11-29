@@ -280,7 +280,7 @@ public class McfChecker {
         if (valuePv != null && valuePv.getTypedValuesCount() == 1) {
           TypedValue typedValue = valuePv.getTypedValues(0);
           String observationValue = McfUtil.stripNamespace(typedValue.getValue());
-          if (observationValue != "" && typedValue.getType() != Mcf.ValueType.NUMBER) {
+          if (!observationValue.isEmpty() && typedValue.getType() != Mcf.ValueType.NUMBER) {
             addLog(
                 "Sanity_SVObs_Value_NotANumber",
                 "Found a non-numeric type in the value field of StatVarObservation but allowNanSVObs was false :: value: '"
@@ -661,6 +661,16 @@ public class McfChecker {
     return true;
   }
 
+  private LogWrapper existenceLogCtx() {
+    if (logCtx instanceof ChunkLog) {
+      LogWrapper parent = ((ChunkLog) logCtx).getParent();
+      if (parent != null) {
+        return parent;
+      }
+    }
+    return logCtx;
+  }
+
   private void submitPropExistenceCheck(
       String prop, String nodeId, Mcf.McfGraph.PropertyValues node)
       throws IOException, InterruptedException {
@@ -668,7 +678,7 @@ public class McfChecker {
       return;
     }
     LogCb logCb =
-        new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
+        new LogCb(existenceLogCtx(), Debug.Log.Level.LEVEL_WARNING, node)
             .setDetail(LogCb.PREF_KEY, prop)
             .setDetail(LogCb.NODE_KEY, nodeId)
             .setCounterSuffix(Vocabulary.PROPERTY_TYPE);
@@ -686,7 +696,7 @@ public class McfChecker {
       return;
     }
     LogCb logCb =
-        new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
+        new LogCb(existenceLogCtx(), Debug.Log.Level.LEVEL_WARNING, node)
             .setDetail(LogCb.VREF_KEY, rawVal)
             .setDetail(LogCb.PROP_KEY, prop)
             .setDetail(LogCb.NODE_KEY, nodeId)
@@ -701,7 +711,7 @@ public class McfChecker {
       return;
     }
     LogCb logCb =
-        new LogCb(logCtx, Debug.Log.Level.LEVEL_ERROR, node)
+        new LogCb(existenceLogCtx(), Debug.Log.Level.LEVEL_ERROR, node)
             .setDetail(LogCb.PREF_KEY, Vocabulary.OBSERVATION_ABOUT)
             .setDetail(LogCb.NODE_KEY, observationAbout)
             .setCounterSuffix(Vocabulary.OBSERVATION_ABOUT);
@@ -715,7 +725,7 @@ public class McfChecker {
       return;
     }
     LogCb logCb =
-        new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
+        new LogCb(existenceLogCtx(), Debug.Log.Level.LEVEL_WARNING, node)
             .setDetail(LogCb.SUB_KEY, sub)
             .setDetail(LogCb.PRED_KEY, pred)
             .setDetail(LogCb.OBJ_KEY, obj)

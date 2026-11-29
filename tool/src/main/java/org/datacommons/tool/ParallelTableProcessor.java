@@ -77,6 +77,13 @@ final class ParallelTableProcessor {
   private final StatsBridge statsBridge;
   private final int chunkBytes;
 
+  // Aggregated across all completed CSV files so Processor emits final adjusted counts once
+  // after finalizeConsistencyCheck().
+  private boolean completedAnyCsv = false;
+  private long totalRowSuccesses = 0;
+  private long totalNodeSuccesses = 0;
+  private long totalPvSuccesses = 0;
+
   ParallelTableProcessor(
       Args args,
       ExecutorService execService,
@@ -128,32 +135,43 @@ final class ParallelTableProcessor {
     return Math.max(4, Math.min(desired, cap));
   }
 
+  boolean hasCompletedAnyCsv() {
+    return completedAnyCsv;
+  }
+
+  long getTotalRowSuccesses() {
+    return totalRowSuccesses;
+  }
+
+  long getTotalNodeSuccesses() {
+    return totalNodeSuccesses;
+  }
+
+  long getTotalPvSuccesses() {
+    return totalPvSuccesses;
+  }
+
   // ---- Mutator / Checker / Serializer seams for fast-path wiring ----
 
   private Mcf.McfGraph mutateRowGraph(Mcf.McfGraph parsedGraph, LogWrapper log) {
-    // Fast-path hook: swap to an in-place/read-only McfMutator.mutate(McfGraph, ...) overload so
-    // unmutated rows return parsedGraph unchanged without copying builders.
-    return McfMutator.mutate(
-        parsedGraph.toBuilder(), log, /* isBaseDc= */ true, /* generateFallbacks= */ false);
+    return McfMutator.mutateIfNeeded(
+        parsedGraph, log, /* isBaseDc= */ true, /* generateFallbacks= */ false);
   }
 
-  private boolean checkRowGraph(Mcf.McfGraph parsedGraph, Mcf.McfGraph mutatedGraph, LogWrapper log)
+  private boolean checkRowGraph(Mcf.McfGraph graph, boolean wasMutated, LogWrapper log)
       throws IOException, InterruptedException {
-    // Fast-path hook: swap to McfChecker.checkPostMutate(..., mutatedGraph != parsedGraph, log)
-    // to skip re-running deterministic checks already validated inside TmcfCsvParser.
-    return McfChecker.check(
-        mutatedGraph,
+    return McfChecker.checkPostMutate(
+        graph,
         existenceChecker,
         statVarState,
         args.checkObservationAbout,
         args.allowNonNumericStatVarObservation,
+        wasMutated,
         log);
   }
 
   private void formatGraph(Writer writer, Mcf.McfGraph graph) throws IOException {
-    // Fast-path hook: delegates to streaming McfTextWriter (or McfUtil.serializeMcfGraph(...,
-    // Appendable, false)).
-    McfTextWriter.appendGraph(writer, graph);
+    McfUtil.serializeMcfGraph(graph, writer, false);
   }
 
   // ---- Main CSV processing pipeline ----
@@ -538,6 +556,7 @@ final class ParallelTableProcessor {
         existenceChecker.addComplexValueNodes(mutated);
       }
 
+      boolean wasMutated = (mutated != g);
       boolean mcfSuccess;
       Mcf.McfGraph svSubgraph = null;
       if (statVarState != null && hasStatVarNode(mutated)) {
@@ -556,9 +575,9 @@ final class ParallelTableProcessor {
         svSubgraph = svBuilder.build();
         Mcf.McfGraph nonSvGraph = nonSvBuilder.build();
         mcfSuccess =
-            nonSvGraph.getNodesCount() == 0 || checkRowGraph(nonSvGraph, nonSvGraph, chunkLog);
+            nonSvGraph.getNodesCount() == 0 || checkRowGraph(nonSvGraph, wasMutated, chunkLog);
       } else {
-        mcfSuccess = checkRowGraph(g, mutated, chunkLog);
+        mcfSuccess = checkRowGraph(mutated, wasMutated, chunkLog);
       }
 
       Mcf.McfGraph finalGraph;
@@ -895,7 +914,7 @@ final class ParallelTableProcessor {
       if (done.deferredSvChecks != null) {
         for (int i = 0; i < done.deferredSvChecks.size(); i++) {
           DeferredSvCheck d = done.deferredSvChecks.get(i);
-          boolean svOk = checkRowGraph(d.svGraph, d.svGraph, logCtx);
+          boolean svOk = checkRowGraph(d.svGraph, /* wasMutated= */ true, logCtx);
           if (!svOk) {
             done.chunkStats.markRowFailed(d.rowIndex, d.nonSvSuccess, d.nodeCount, d.pvCount);
           }
@@ -992,9 +1011,10 @@ final class ParallelTableProcessor {
           e.printStackTrace();
         }
       }
-      logCtx.incrementInfoCounterBy("NumRowSuccesses", fileRowSuccesses);
-      logCtx.incrementInfoCounterBy("NumNodeSuccesses", fileNodeSuccesses);
-      logCtx.incrementInfoCounterBy("NumPVSuccesses", filePvSuccesses);
+      totalRowSuccesses += fileRowSuccesses;
+      totalNodeSuccesses += fileNodeSuccesses;
+      totalPvSuccesses += filePvSuccesses;
+      completedAnyCsv = true;
       if (currentCsvFile != null) {
         logger.info(
             "Checked "

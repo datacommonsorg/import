@@ -265,6 +265,24 @@ public final class ChunkStats {
     return numRows;
   }
 
+  public void markRowMcfFailed(int rowIndex) {
+    if (rowIndex >= 0 && rowIndex < numRows) {
+      rowMcfPassed[rowIndex] = false;
+    }
+  }
+
+  public boolean getRowMcfPassed(int rowIndex) {
+    return rowMcfPassed[rowIndex];
+  }
+
+  public int getRowNodeCount(int rowIndex) {
+    return rowNodeCounts[rowIndex];
+  }
+
+  public int getRowPvCount(int rowIndex) {
+    return rowPvCounts[rowIndex];
+  }
+
   /**
    * Returns {@code false} only when {@code placeDcid} is provably NOT a sample place (either
    * explicit sample places were provided and exclude it, or its sample bucket was already filled
