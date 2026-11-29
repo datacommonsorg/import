@@ -3,7 +3,6 @@ package org.datacommons.util;
 import java.io.IOException;
 import java.io.Writer;
 import java.util.Map;
-import java.util.TreeSet;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
 import org.datacommons.util.SummaryReportGenerator.StatVarSummary;
@@ -33,27 +32,25 @@ class CSVReportWriter {
     CSVFormat csvFormat = CSVFormat.DEFAULT.withHeader(ReportHeaders.class);
 
     try (final CSVPrinter printer = new CSVPrinter(sw, csvFormat)) {
-      records.forEach(
-          (sv, summary) -> {
-            try {
-              TreeSet<String> dates = (TreeSet<String>) (summary.getUniqueDates());
-              printer.printRecord(
-                  sv,
-                  summary.places.size(),
-                  summary.numObservations,
-                  summary.getMinValue(),
-                  summary.getMaxValue(),
-                  summary.dates.size(),
-                  !summary.dates.isEmpty() ? dates.first() : "",
-                  !summary.dates.isEmpty() ? dates.last() : "",
-                  summary.mMethods.toString(),
-                  summary.units.toString(),
-                  summary.scalingFactors.toString(),
-                  summary.observationPeriods.toString());
-            } catch (IOException e) {
-              e.printStackTrace();
-            }
-          });
+      if (records == null) {
+        return;
+      }
+      for (Map.Entry<String, StatVarSummary> entry : records.entrySet()) {
+        StatVarSummary summary = entry.getValue();
+        printer.printRecord(
+            entry.getKey(),
+            summary.getNumPlaces(),
+            summary.getNumObservationsLong(),
+            summary.getMinValue(),
+            summary.getMaxValue(),
+            summary.getNumUniqueDates(),
+            summary.getMinDate(),
+            summary.getMaxDate(),
+            summary.mMethods.toString(),
+            summary.units.toString(),
+            summary.scalingFactors.toString(),
+            summary.observationPeriods.toString());
+      }
     }
   }
 }

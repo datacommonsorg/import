@@ -14,18 +14,23 @@
 
 package org.datacommons.util;
 
-import com.google.common.hash.Hasher;
-import com.google.common.hash.Hashing;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.http.HttpClient;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.datacommons.proto.Debug;
 import org.datacommons.proto.Debug.DataPoint;
 import org.datacommons.proto.Debug.DataPoint.DataValue;
@@ -36,31 +41,35 @@ import org.datacommons.proto.LogLocation;
 import org.datacommons.proto.LogLocation.Location;
 import org.datacommons.proto.Mcf.McfGraph;
 import org.datacommons.proto.Mcf.ValueType;
+import org.datacommons.util.PlaceSeriesSummary.CompactDataPoint;
+import org.datacommons.util.PlaceSeriesSummary.CompactDataValue;
 import org.datacommons.util.PlaceSeriesSummary.SeriesSummary;
 import org.datacommons.util.SummaryReportGenerator.StatVarSummary;
 
 // A checker that checks time-series for holes, variance in values, etc.
 // This class is thread-safe.
-// Concurrency of map objects are handled by:
-// a. using a ConcurrentMap when methods that use the map are on a hot path and it is ok for access
-//    to the map to be race-y (samplePlaces and svObsValues).
-// b. making methods that access the map synchronized because when methods are not on a hot path and
-//    it is not ok for access to the map to be race-y (seriesSummaryMap).
-public class StatChecker {
+public class StatChecker implements Closeable {
   private static final int MAX_PLACES_FOR_TYPE_INFERRED_NS = 5;
   private static final int MAX_PLACES_FOR_TYPELESS_NS = 25;
   private static final double SMALL_NUMBER = 0.000001;
   private static final String RECEIVED_SAMPLE_PLACES_KEY = "Received_Sample_Places";
-  private static final Character PLACE_NAMESPACE_DELIMITER = '/';
-  private static final List<String> SVOBS_VALUE_KEY_PROPS =
-      List.of(
-          Vocabulary.OBSERVATION_ABOUT,
-          Vocabulary.VARIABLE_MEASURED,
-          Vocabulary.MEASUREMENT_METHOD,
-          Vocabulary.OBSERVATION_PERIOD,
-          Vocabulary.SCALING_FACTOR,
-          Vocabulary.UNIT,
-          Vocabulary.OBSERVATION_DATE);
+  private static final char PLACE_NAMESPACE_DELIMITER = '/';
+  private static final int PARALLEL_CHECK_THRESHOLD = 64;
+  private static final int MAX_CHECK_THREADS = 16;
+
+  // Precomputed bucket keys for common length-bucketed namespaces to avoid per-row string
+  // allocations.
+  private static final int CACHED_KEY_MAX_LEN = 64;
+  private static final String[] GEOID_BUCKET_KEYS = new String[CACHED_KEY_MAX_LEN];
+  private static final String[] NUTS_BUCKET_KEYS = new String[CACHED_KEY_MAX_LEN];
+
+  static {
+    for (int i = 0; i < CACHED_KEY_MAX_LEN; i++) {
+      GEOID_BUCKET_KEYS[i] = "geoId" + i;
+      NUTS_BUCKET_KEYS[i] = "nuts" + i;
+    }
+  }
+
   private static final List<String> COUNTER_KEYS =
       List.of(
           "StatsCheck_MultipleValueTypesInASeries",
@@ -71,21 +80,48 @@ public class StatChecker {
           "StatsCheck_Invalid_Date",
           "StatsCheck_Inconsistent_Date_Granularity",
           "StatsCheck_Data_Holes");
-  private static final Set<String> TYPE_INFERRED_PLACE_NAMESPACES = Set.of("geoId", "nuts");
   private static final int NUM_SUMMARY_ENTRIES_PER_COUNTER = 10;
+
+  /**
+   * Retroactive success-counter adjustments produced by {@link
+   * #finalizeConsistencyCheck(LogWrapper)} when consistency checking spilled to disk.
+   */
+  public static final class ConsistencyAdjustments {
+    public static final ConsistencyAdjustments ZERO = new ConsistencyAdjustments(0, 0, 0, 0);
+
+    public final long failedRows;
+    public final long failedNodes;
+    public final long failedPvs;
+    public final long inconsistentObsCount;
+
+    public ConsistencyAdjustments(
+        long failedRows, long failedNodes, long failedPvs, long inconsistentObsCount) {
+      this.failedRows = failedRows;
+      this.failedNodes = failedNodes;
+      this.failedPvs = failedPvs;
+      this.inconsistentObsCount = inconsistentObsCount;
+    }
+  }
+
   private final LogWrapper logCtx;
   // key is place dcid
   private final Map<String, PlaceSeriesSummary> placeSeriesSummaryMap;
   private final Map<String, StatVarSummary> svSummaryMap;
+  // Shared global dictionaries for compact per-SV sets and spill records.
+  private final StringDictionary placeDict;
+  private final StringDictionary svDict;
+  private final StringDictionary dateDict;
+  private final StringDictionary fileDict;
   // key is generated by getSamplePlacesKey, value is set of place dcids
   private final ConcurrentMap<String, Set<String>> samplePlaces;
+  // Immutable snapshot of buckets that have reached their capacity (5 or 25), enabling lock-free
+  // worker filtering in ChunkStats.
+  private final ConcurrentHashMap<String, Set<String>> finalizedFullBuckets;
+  private final Set<String> explicitSamplePlaces;
   private final boolean shouldGenerateSamplePlaces;
-  // Tracks global state on StatVarObservations to detect whether there are multiple of the
-  // same StatVarObservation with inconsistent values. The key is a hash made up of a set of
-  // properties that distinguish a StatVarObservation and the value is the first value seen of that
-  // StatVarObservation.
-  private final ConcurrentMap<Long, Float> svObValues;
-  private final String EMPTY_PROP_STRING = "EMPTY_PROP";
+  private final SvObsConsistencyIndex consistencyIndex;
+  private final SvObsConsistencyIndex.FingerprintBuffer legacyFpBuf;
+  private long nextRowSeq;
   private StatVarState statVarState;
   private ExistenceChecker existenceChecker;
   private boolean checkMeasurementResult;
@@ -99,17 +135,45 @@ public class StatChecker {
       StatVarState statVarState,
       ExistenceChecker existenceChecker,
       boolean checkMeasurementResult) {
+    this(logCtx, samplePlaces, statVarState, existenceChecker, checkMeasurementResult, -1, -1);
+  }
+
+  public StatChecker(LogWrapper logCtx, Set<String> samplePlaces) {
+    this(logCtx, samplePlaces, null, null, false, -1, -1);
+  }
+
+  // Package-private constructor for tests needing explicit spill thresholds/partitions.
+  StatChecker(
+      LogWrapper logCtx,
+      Set<String> samplePlaces,
+      StatVarState statVarState,
+      ExistenceChecker existenceChecker,
+      boolean checkMeasurementResult,
+      int customSpillThreshold,
+      int customNumPartitions) {
     this.logCtx = logCtx;
     this.placeSeriesSummaryMap = new HashMap<>();
+    this.placeDict = new StringDictionary();
+    this.svDict = new StringDictionary();
+    this.dateDict = new StringDictionary();
+    this.fileDict = new StringDictionary();
     this.samplePlaces = new ConcurrentHashMap<>();
-    this.svObValues = new ConcurrentHashMap<>();
+    this.finalizedFullBuckets = new ConcurrentHashMap<>();
     this.svSummaryMap = new HashMap<>();
+    this.legacyFpBuf = new SvObsConsistencyIndex.FingerprintBuffer();
     if (samplePlaces == null) {
       this.shouldGenerateSamplePlaces = true;
+      this.explicitSamplePlaces = null;
     } else {
       this.shouldGenerateSamplePlaces = false;
       this.samplePlaces.put(RECEIVED_SAMPLE_PLACES_KEY, samplePlaces);
+      this.explicitSamplePlaces = Set.copyOf(samplePlaces);
     }
+    this.consistencyIndex =
+        customSpillThreshold >= 0
+            ? new SvObsConsistencyIndex(
+                placeDict, svDict, dateDict, fileDict, customSpillThreshold, customNumPartitions)
+            : new SvObsConsistencyIndex(placeDict, svDict, dateDict, fileDict);
     this.statVarState = statVarState;
     this.existenceChecker = existenceChecker;
     this.checkMeasurementResult = checkMeasurementResult;
@@ -121,18 +185,161 @@ public class StatChecker {
     }
   }
 
-  public StatChecker(LogWrapper logCtx, Set<String> samplePlaces) {
-    this(logCtx, samplePlaces, null, null, false);
+  /**
+   * Sets the parent directory used if the SVObs consistency index spills to disk (typically the
+   * output directory; never {@code /tmp}). Falls back to the current working directory if unset.
+   */
+  public void setSpillDirectory(Path spillParentDir) {
+    this.consistencyIndex.setSpillDirectory(spillParentDir);
+  }
+
+  /** Creates a worker-local, non-thread-safe chunk accumulator for parallel row processing. */
+  public ChunkStats newChunkStats() {
+    return new ChunkStats(shouldGenerateSamplePlaces, explicitSamplePlaces, finalizedFullBuckets);
+  }
+
+  /**
+   * Merges a worker-produced {@link ChunkStats} strictly in input order on the committer thread.
+   *
+   * <p>Returns a per-row {@code boolean[]} indicating immediate consistency pass (always {@code
+   * true} once consistency checking has spilled to disk, with exact retroactive adjustments
+   * returned by {@link #finalizeConsistencyCheck(LogWrapper)}).
+   */
+  public synchronized boolean[] mergeChunk(ChunkStats cs, LogWrapper log) {
+    if (cs == null || cs.numRows == 0) {
+      return new boolean[0];
+    }
+    LogWrapper targetLog = log != null ? log : this.logCtx;
+
+    int[] placeRemap = remapDictionary(cs.localPlaces, placeDict);
+    int[] dateRemap = remapDictionary(cs.localDates, dateDict);
+    int[] svRemap = remapDictionary(cs.localSvs, svDict);
+    int[] fileRemap = remapDictionary(cs.localFiles, fileDict);
+
+    // 1. Merge per-SV summaries in exact first-seen insertion order.
+    for (Map.Entry<String, ChunkStats.ChunkSvSummary> entry : cs.svSummaries.entrySet()) {
+      String svDcid = entry.getKey();
+      ChunkStats.ChunkSvSummary chunkSv = entry.getValue();
+      StatVarSummary globalSv =
+          svSummaryMap.computeIfAbsent(svDcid, k -> new StatVarSummary(placeDict, dateDict));
+      globalSv.addObservations(chunkSv.numObservations);
+      globalSv.minValue = Math.min(globalSv.minValue, chunkSv.minValue);
+      globalSv.maxValue = Math.max(globalSv.maxValue, chunkSv.maxValue);
+      chunkSv.placeIds.forEach(localId -> globalSv.addPlaceId(placeRemap[localId]));
+      chunkSv.dateIds.forEach(localId -> globalSv.addDateId(dateRemap[localId]));
+      globalSv.updateDateBounds(chunkSv.minDate, chunkSv.maxDate);
+      globalSv.mMethods.addAll(chunkSv.mMethods);
+      globalSv.units.addAll(chunkSv.units);
+      globalSv.scalingFactors.addAll(chunkSv.scalingFactors);
+      globalSv.observationPeriods.addAll(chunkSv.observationPeriods);
+    }
+
+    // 2. Select sample places in exact sequential order and append their series observations.
+    for (int i = 0; i < cs.sampleObs.size(); i++) {
+      ChunkStats.SampleObs obs = cs.sampleObs.get(i);
+      String placeDcid = placeDict.get(placeRemap[obs.localPlaceId]);
+      if (shouldExtractSeriesInfo(placeDcid)) {
+        String svDcid = svDict.get(svRemap[obs.localSvId]);
+        String obsDate = dateDict.get(dateRemap[obs.localDateId]);
+        String file = obs.locMode == 1 ? fileDict.get(fileRemap[obs.localFileId]) : null;
+        placeSeriesSummaryMap
+            .computeIfAbsent(placeDcid, k -> new PlaceSeriesSummary())
+            .addObservation(
+                placeDcid,
+                svDcid,
+                obs.mMethod,
+                obs.obsPeriod,
+                obs.scalingFactor,
+                obs.unit,
+                obsDate,
+                obs.valueType,
+                obs.rawValue,
+                obs.column,
+                obs.locMode,
+                file,
+                obs.lineNumber,
+                obs.multiLocations);
+      }
+    }
+
+    // 3. Feed numeric SVObs into the two-tier consistency index.
+    boolean[] rowPassed = new boolean[cs.numRows];
+    Arrays.fill(rowPassed, true);
+    long baseRowSeq = nextRowSeq;
+    nextRowSeq += cs.numRows;
+
+    for (int i = 0; i < cs.numConsistencyObs; i++) {
+      int r = cs.obsRowIdx[i];
+      long globalRowSeq = baseRowSeq + r;
+      boolean countedAsSuccess = cs.rowMcfPassed[r] && rowPassed[r];
+      try {
+        boolean ok =
+            consistencyIndex.checkOrSpill(
+                cs.obsFp[i],
+                cs.obsFloatBits[i],
+                globalRowSeq,
+                placeRemap[cs.obsLocalPlaceId[i]],
+                svRemap[cs.obsLocalSvId[i]],
+                dateRemap[cs.obsLocalDateId[i]],
+                fileRemap[cs.obsLocalFileId[i]],
+                cs.obsLineNumber[i],
+                cs.rowNodeCounts[r],
+                cs.rowPvCounts[r],
+                countedAsSuccess,
+                targetLog);
+        if (!ok) {
+          rowPassed[r] = false;
+        }
+      } catch (IOException e) {
+        throw new UncheckedIOException("Failed spilling StatVarObservation consistency state", e);
+      }
+    }
+    return rowPassed;
+  }
+
+  /**
+   * Finalizes any spilled SVObs consistency partitions, logs up to 30 exemplars in exact input
+   * order, records the exact total error count, deletes temporary spill files, and returns exact
+   * retroactive success-counter adjustments.
+   */
+  public synchronized ConsistencyAdjustments finalizeConsistencyCheck(LogWrapper log)
+      throws IOException {
+    LogWrapper targetLog = log != null ? log : this.logCtx;
+    return consistencyIndex.finalizeConsistencyCheck(targetLog);
+  }
+
+  public synchronized ConsistencyAdjustments finalizeConsistencyCheck() throws IOException {
+    return finalizeConsistencyCheck(this.logCtx);
+  }
+
+  @Override
+  public synchronized void close() {
+    consistencyIndex.close();
+  }
+
+  boolean hasConsistencySpilled() {
+    return consistencyIndex.hasSpilled();
+  }
+
+  SvObsConsistencyIndex getConsistencyIndex() {
+    return consistencyIndex;
+  }
+
+  private static int[] remapDictionary(StringDictionary local, StringDictionary global) {
+    int n = local.size();
+    int[] map = new int[n];
+    for (int i = 0; i < n; i++) {
+      map[i] = global.getOrAdd(local.get(i));
+    }
+    return map;
   }
 
   // Given a graph, extract stat var info and time series info (about the chosen sample places) from
   // the statVarObservation nodes.
-  //
-  // TODO (chejennifer): Look into optimizing this so that there can be less contention
   public synchronized void extractStatsFromGraph(McfGraph graph) {
     for (Map.Entry<String, McfGraph.PropertyValues> nodeEntry : graph.getNodesMap().entrySet()) {
       McfGraph.PropertyValues node = nodeEntry.getValue();
-      // We will extract basic stat var information from every StatVarObservation nodes
+      // We will extract basic stat var information from every StatVarObservation node
       extractStatVarInfoFromNode(node);
       // We will only extract series information from StatVarObservation nodes about sample places
       String placeDcid = McfUtil.getPropVal(node, Vocabulary.OBSERVATION_ABOUT);
@@ -146,78 +353,490 @@ public class StatChecker {
 
   // Given a graph, for each node that is a statVarObservation node with a number value, check for
   // any value inconsistencies. Return false if there are any svObsValueInconsistencies found.
-  public boolean checkSvObsInGraph(McfGraph graph) {
+  public synchronized boolean checkSvObsInGraph(McfGraph graph) {
     boolean success = true;
+    long rowSeq = nextRowSeq++;
+    int nodeCount = graph.getNodesCount();
+    int pvCount = 0;
+    for (McfGraph.PropertyValues node : graph.getNodesMap().values()) {
+      pvCount += node.getPvsCount();
+    }
     for (Map.Entry<String, McfGraph.PropertyValues> node : graph.getNodesMap().entrySet()) {
-      if (McfUtil.isSvObWithNumberValue(node.getValue())) {
-        success &= checkSvObsValueInconsistency(node.getValue());
+      if (isSvObWithNumberValueFast(node.getValue())) {
+        boolean nodeOk =
+            checkSvObsValueInconsistency(node.getValue(), rowSeq, nodeCount, pvCount, success);
+        success &= nodeOk;
       }
     }
     return success;
+  }
+
+  private static boolean isSvObWithNumberValueFast(McfGraph.PropertyValues node) {
+    McfGraph.Values valueVals = node.getPvsOrDefault(Vocabulary.VALUE, null);
+    return valueVals != null
+        && valueVals.getTypedValuesCount() > 0
+        && valueVals.getTypedValues(0).getType() == ValueType.NUMBER
+        && ChunkStats.hasStatVarObservationType(node);
   }
 
   // Iterate through seriesSummaries, perform a list of checks (value inconsistencies, sigma
   // variance, percent fluctuations, holes in dates, invalid dates, etc) and add these results to
   // the logCtx.
   public synchronized void check() throws IOException, InterruptedException {
-    Map<String, Integer> countersRemaining = new HashMap<>();
-    for (String counterKey : COUNTER_KEYS) {
-      countersRemaining.put(counterKey, NUM_SUMMARY_ENTRIES_PER_COUNTER);
-    }
+    List<SeriesSummary> allSeries = new ArrayList<>();
     for (PlaceSeriesSummary placeSeriesSummary : placeSeriesSummaryMap.values()) {
       for (Map<Long, SeriesSummary> seriesSummaryMap :
           placeSeriesSummary.getSvSeriesSummaryMap().values()) {
-        for (SeriesSummary seriesSummary : seriesSummaryMap.values()) {
-          String svDcid = seriesSummary.getValidationResult().getStatVarDcid();
-          List<DataPoint> timeSeries = seriesSummary.getTimeSeriesAsList();
+        allSeries.addAll(seriesSummaryMap.values());
+      }
+    }
 
-          StatValidationResult.Builder resBuilder = seriesSummary.validationResult;
+    if (!allSeries.isEmpty()) {
+      SeriesCheckResult[] results = runSeriesChecks(allSeries);
 
-          // General checks; these don't depend on the type of the values.
+      Map<String, Integer> countersRemaining = new HashMap<>();
+      for (String counterKey : COUNTER_KEYS) {
+        countersRemaining.put(counterKey, NUM_SUMMARY_ENTRIES_PER_COUNTER);
+      }
 
-          // Check that the ValueType of all values are the same
-          checkSeriesTypeInconsistencies(timeSeries, resBuilder, logCtx);
-          // Check inconsistent values (sawtooth).
-          checkSeriesValueInconsistencies(timeSeries, resBuilder, logCtx);
-          // Check for holes in dates, invalid dates, etc.
-          checkDates(timeSeries, resBuilder, logCtx);
+      // Apply warning counters and the "first 10 per counter" summary cap strictly in original
+      // iteration order.
+      long totalMultiType = 0;
+      long totalInconsistentVals = 0;
+      long total3Sigma = 0;
+      long totalPct500 = 0;
+      long totalPct100 = 0;
+      long totalInvalidDate = 0;
+      long totalInconsistentDateGran = 0;
+      long totalDataHoles = 0;
 
-          ValueType type = seriesSummary.getValueType();
+      for (int i = 0; i < allSeries.size(); i++) {
+        SeriesSummary seriesSummary = allSeries.get(i);
+        SeriesCheckResult r = results[i];
 
-          if (type == ValueType.NUMBER) {
-            // Check N-Sigma variance.
-            checkSigmaDivergence(timeSeries, resBuilder, logCtx);
-            // Check N-Percent fluctuations.
-            checkPercentFluctuations(timeSeries, resBuilder, logCtx);
+        totalMultiType += r.countMultiType;
+        totalInconsistentVals += r.countInconsistentVals;
+        total3Sigma += r.count3Sigma;
+        totalPct500 += r.countPct500;
+        totalPct100 += r.countPct100;
+        totalInvalidDate += r.countInvalidDate;
+        totalInconsistentDateGran += r.countInconsistentDateGran;
+        totalDataHoles += r.countDataHoles;
+
+        StatValidationResult.Builder resBuilder = seriesSummary.validationResult;
+        if (r.validationEntries != null) {
+          for (StatValidationEntry entry : r.validationEntries) {
+            resBuilder.addValidationCounters(entry);
           }
+        }
 
-          if (type == ValueType.RESOLVED_REF && checkMeasurementResult) {
-            checkMeasurementResult(svDcid, timeSeries);
-          }
+        if (r.needsMeasurementResultCheck) {
+          String svDcid = resBuilder.getStatVarDcid();
+          checkMeasurementResult(svDcid, seriesSummary.getTimeSeriesAsList());
+        }
 
-          // add result to log.
-          if (!resBuilder.getValidationCountersList().isEmpty() && !countersRemaining.isEmpty()) {
-            // only add entry if resBuilder contains a validation counter that we still want to add
-            // entries for.
-            boolean shouldAddEntry = false;
-            for (StatValidationEntry entry : resBuilder.getValidationCountersList()) {
-              String counterKey = entry.getCounterKey();
-              if (countersRemaining.containsKey(counterKey)) {
-                shouldAddEntry = true;
-                countersRemaining.compute(counterKey, (k, v) -> v != null ? v - 1 : 0);
-                if (countersRemaining.get(counterKey) < 1) countersRemaining.remove(counterKey);
-              }
+        if (!resBuilder.getValidationCountersList().isEmpty() && !countersRemaining.isEmpty()) {
+          boolean shouldAddEntry = false;
+          for (StatValidationEntry entry : resBuilder.getValidationCountersList()) {
+            String counterKey = entry.getCounterKey();
+            if (countersRemaining.containsKey(counterKey)) {
+              shouldAddEntry = true;
+              countersRemaining.compute(counterKey, (k, v) -> v != null ? v - 1 : 0);
+              if (countersRemaining.get(counterKey) < 1) countersRemaining.remove(counterKey);
             }
-            if (shouldAddEntry) logCtx.addStatsCheckSummaryEntry(resBuilder.build());
+          }
+          if (shouldAddEntry) {
+            logCtx.addStatsCheckSummaryEntry(resBuilder.build());
           }
         }
       }
+
+      incrementWarningLong(logCtx, "StatsCheck_MultipleValueTypesInASeries", totalMultiType);
+      incrementWarningLong(logCtx, "StatsCheck_Inconsistent_Values", totalInconsistentVals);
+      incrementWarningLong(logCtx, "StatsCheck_3_Sigma", total3Sigma);
+      incrementWarningLong(logCtx, "StatsCheck_MaxPercentFluctuationGreaterThan500", totalPct500);
+      incrementWarningLong(logCtx, "StatsCheck_MaxPercentFluctuationGreaterThan100", totalPct100);
+      incrementWarningLong(logCtx, "StatsCheck_Invalid_Date", totalInvalidDate);
+      incrementWarningLong(
+          logCtx, "StatsCheck_Inconsistent_Date_Granularity", totalInconsistentDateGran);
+      incrementWarningLong(logCtx, "StatsCheck_Data_Holes", totalDataHoles);
     }
+
     // Drain the existence check calls that potentially have been submitted by
     // calls to checkMeasurementResult.
     if (existenceChecker != null && checkMeasurementResult) {
       existenceChecker.drainRemoteCalls();
     }
+  }
+
+  private static void incrementWarningLong(LogWrapper log, String counter, long total) {
+    if (total <= 0) {
+      return;
+    }
+    long rem = total;
+    while (rem > 0) {
+      int step = (int) Math.min(Integer.MAX_VALUE, rem);
+      log.incrementWarningCounterBy(counter, step);
+      rem -= step;
+    }
+  }
+
+  private SeriesCheckResult[] runSeriesChecks(List<SeriesSummary> allSeries)
+      throws InterruptedException, IOException {
+    int count = allSeries.size();
+    SeriesCheckResult[] results = new SeriesCheckResult[count];
+    int numThreads =
+        Math.min(Math.max(1, Runtime.getRuntime().availableProcessors()), MAX_CHECK_THREADS);
+
+    if (count < PARALLEL_CHECK_THRESHOLD || numThreads <= 1) {
+      for (int i = 0; i < count; i++) {
+        results[i] = evaluateSeries(allSeries.get(i), checkMeasurementResult);
+      }
+      return results;
+    }
+
+    int workers = Math.min(numThreads, count);
+    AtomicInteger nextIdx = new AtomicInteger(0);
+    ExecutorService executor =
+        Executors.newFixedThreadPool(
+            workers,
+            r -> {
+              Thread t = new Thread(r, "dc-stat-checker");
+              t.setDaemon(true);
+              return t;
+            });
+    try {
+      List<Future<?>> futures = new ArrayList<>(workers);
+      for (int w = 0; w < workers; w++) {
+        futures.add(
+            executor.submit(
+                () -> {
+                  int idx;
+                  while ((idx = nextIdx.getAndIncrement()) < count) {
+                    results[idx] = evaluateSeries(allSeries.get(idx), checkMeasurementResult);
+                  }
+                }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      throw new IOException("Failed during parallel StatChecker evaluation", cause);
+    } finally {
+      executor.shutdownNow();
+    }
+    return results;
+  }
+
+  private static final class SeriesCheckResult {
+    List<StatValidationEntry> validationEntries;
+    int countMultiType;
+    int countInconsistentVals;
+    int count3Sigma;
+    int countPct500;
+    int countPct100;
+    int countInvalidDate;
+    int countInconsistentDateGran;
+    int countDataHoles;
+    boolean needsMeasurementResultCheck;
+
+    void addEntry(StatValidationEntry entry) {
+      if (validationEntries == null) {
+        validationEntries = new ArrayList<>(2);
+      }
+      validationEntries.add(entry);
+    }
+  }
+
+  private static SeriesCheckResult evaluateSeries(
+      SeriesSummary seriesSummary, boolean checkMeasurementResult) {
+    SeriesCheckResult out = new SeriesCheckResult();
+    Collection<CompactDataPoint> pointsCol = seriesSummary.compactPoints.values();
+    if (pointsCol.isEmpty()) {
+      return out;
+    }
+    List<CompactDataPoint> points = new ArrayList<>(pointsCol);
+
+    // 1. Type consistency check.
+    checkCompactTypeInconsistencies(points, out);
+    // 2. Value consistency check (sawtooth).
+    checkCompactValueInconsistencies(points, out);
+    // 3. Date checks (invalid dates, inconsistent granularity, data holes).
+    checkCompactDates(points, out);
+
+    ValueType type = seriesSummary.getValueType();
+    if (type == ValueType.NUMBER) {
+      // Parse numeric values once and reuse for both sigma divergence and percent fluctuations.
+      double[] parsedVals = new double[points.size()];
+      boolean[] isNumeric = new boolean[points.size()];
+      for (int i = 0; i < points.size(); i++) {
+        CompactDataPoint cp = points.get(i);
+        if (cp.firstType == ValueType.NUMBER) {
+          try {
+            parsedVals[i] = Double.parseDouble(cp.firstValue);
+            isNumeric[i] = true;
+          } catch (NumberFormatException ignored) {
+            // Non-double NUMBER value (e.g. boolean): treat as non-numeric.
+          }
+        }
+      }
+      checkCompactSigmaDivergence(points, parsedVals, isNumeric, out);
+      checkCompactPercentFluctuations(points, parsedVals, isNumeric, out);
+    }
+
+    if (type == ValueType.RESOLVED_REF && checkMeasurementResult) {
+      out.needsMeasurementResultCheck = true;
+    }
+    return out;
+  }
+
+  private static void checkCompactTypeInconsistencies(
+      List<CompactDataPoint> points, SeriesCheckResult out) {
+    ValueType firstType = null;
+    CompactDataPoint firstCp = null;
+    StatValidationEntry.Builder builder = null;
+
+    for (int i = 0; i < points.size(); i++) {
+      CompactDataPoint cp = points.get(i);
+      if (firstType == null) {
+        firstType = cp.firstType;
+        firstCp = cp;
+      } else if (firstType != cp.firstType) {
+        if (builder == null) {
+          builder =
+              StatValidationEntry.newBuilder()
+                  .setCounterKey("StatsCheck_MultipleValueTypesInASeries")
+                  .addProblemPoints(firstCp.toDataPoint());
+        }
+        builder.addProblemPoints(cp.toDataPoint());
+        out.countMultiType++;
+      }
+      if (cp.extraValues != null) {
+        DataPoint materialized = null;
+        for (int j = 0; j < cp.extraValues.size(); j++) {
+          CompactDataValue ev = cp.extraValues.get(j);
+          if (firstType != ev.type) {
+            if (builder == null) {
+              builder =
+                  StatValidationEntry.newBuilder()
+                      .setCounterKey("StatsCheck_MultipleValueTypesInASeries")
+                      .addProblemPoints(firstCp.toDataPoint());
+            }
+            if (materialized == null) {
+              materialized = cp.toDataPoint();
+            }
+            builder.addProblemPoints(materialized);
+            out.countMultiType++;
+          }
+        }
+      }
+    }
+    if (builder != null) {
+      out.addEntry(builder.build());
+    }
+  }
+
+  private static void checkCompactValueInconsistencies(
+      List<CompactDataPoint> points, SeriesCheckResult out) {
+    StatValidationEntry.Builder builder = null;
+    for (int i = 0; i < points.size(); i++) {
+      CompactDataPoint cp = points.get(i);
+      if (cp.extraValues == null) {
+        continue;
+      }
+      String firstVal = cp.firstValue;
+      for (int j = 0; j < cp.extraValues.size(); j++) {
+        if (!cp.extraValues.get(j).value.equals(firstVal)) {
+          if (builder == null) {
+            builder =
+                StatValidationEntry.newBuilder().setCounterKey("StatsCheck_Inconsistent_Values");
+          }
+          builder.addProblemPoints(cp.toDataPoint());
+          out.countInconsistentVals++;
+          break;
+        }
+      }
+    }
+    if (builder != null) {
+      out.addEntry(builder.build());
+    }
+  }
+
+  private static void checkCompactDates(List<CompactDataPoint> points, SeriesCheckResult out) {
+    Set<LocalDateTime> dateTimes = new TreeSet<>();
+    StatValidationEntry.Builder invalidDateBuilder = null;
+    Map<Integer, List<CompactDataPoint>> dateLen = new HashMap<>();
+
+    for (int i = 0; i < points.size(); i++) {
+      CompactDataPoint cp = points.get(i);
+      String date = cp.date;
+      LocalDateTime dateTime = PlaceSeriesSummary.parseIsoDateCached(date);
+      if (dateTime == null) {
+        if (invalidDateBuilder == null) {
+          invalidDateBuilder =
+              StatValidationEntry.newBuilder().setCounterKey("StatsCheck_Invalid_Date");
+        }
+        invalidDateBuilder.addProblemPoints(cp.toDataPoint());
+        out.countInvalidDate++;
+        continue;
+      }
+      dateLen.computeIfAbsent(date.length(), k -> new ArrayList<>()).add(cp);
+      dateTimes.add(dateTime);
+    }
+
+    List<Integer> dateLenList = new ArrayList<>(dateLen.keySet());
+    if (dateLenList.size() > 1) {
+      StatValidationEntry.Builder inconsistentDateBuilder =
+          StatValidationEntry.newBuilder()
+              .setCounterKey("StatsCheck_Inconsistent_Date_Granularity");
+      dateLenList.sort((d1, d2) -> dateLen.get(d2).size() - dateLen.get(d1).size());
+      for (int i = 1; i < dateLenList.size(); i++) {
+        for (CompactDataPoint cp : dateLen.get(dateLenList.get(i))) {
+          inconsistentDateBuilder.addProblemPoints(cp.toDataPoint());
+        }
+      }
+      out.countInconsistentDateGran++;
+      out.addEntry(inconsistentDateBuilder.build());
+      return;
+    }
+
+    if (invalidDateBuilder != null) {
+      out.addEntry(invalidDateBuilder.build());
+      return;
+    }
+
+    long window = -1;
+    LocalDateTime prev = null;
+    for (LocalDateTime dt : dateTimes) {
+      if (prev != null) {
+        long delta = ChronoUnit.MONTHS.between(prev, dt);
+        if (window >= 0 && window != delta) {
+          StringBuilder sb = new StringBuilder("Possible data hole found. Dates in this series: ");
+          for (int i = 0; i < points.size(); i++) {
+            if (i > 0) {
+              sb.append(", ");
+            }
+            sb.append(points.get(i).date);
+          }
+          StatValidationEntry entry =
+              StatValidationEntry.newBuilder()
+                  .setCounterKey("StatsCheck_Data_Holes")
+                  .setAdditionalDetails(sb.toString())
+                  .build();
+          out.countDataHoles++;
+          out.addEntry(entry);
+          return;
+        }
+        window = delta;
+      }
+      prev = dt;
+    }
+  }
+
+  private static void checkCompactSigmaDivergence(
+      List<CompactDataPoint> points,
+      double[] parsedVals,
+      boolean[] isNumeric,
+      SeriesCheckResult out) {
+    if (points.size() < 2) {
+      return;
+    }
+    double weights = 0;
+    double sum = 0;
+    double sumSqDev = 0;
+    for (int i = 0; i < points.size(); i++) {
+      if (!isNumeric[i]) continue;
+      double val = parsedVals[i];
+      if (weights > 0) {
+        sumSqDev += 1 * weights / 1 / (weights + 1) * Math.pow((1 / weights * sum - val), 2);
+      }
+      weights++;
+      sum += val;
+    }
+    if (weights <= 0) {
+      return;
+    }
+    double stdDev = Math.sqrt(sumSqDev * (1.0 / weights));
+    if (stdDev == 0) {
+      return;
+    }
+    double mean = sum * (1.0 / weights);
+    double threshold = 3 * stdDev;
+
+    StatValidationEntry.Builder builder = null;
+    for (int i = 0; i < points.size(); i++) {
+      if (!isNumeric[i]) continue;
+      if (Math.abs(parsedVals[i] - mean) > threshold) {
+        if (builder == null) {
+          builder = StatValidationEntry.newBuilder().setCounterKey("StatsCheck_3_Sigma");
+        }
+        builder.addProblemPoints(points.get(i).toDataPoint());
+        out.count3Sigma++;
+      }
+    }
+    if (builder != null) {
+      out.addEntry(builder.build());
+    }
+  }
+
+  private static void checkCompactPercentFluctuations(
+      List<CompactDataPoint> points,
+      double[] parsedVals,
+      boolean[] isNumeric,
+      SeriesCheckResult out) {
+    double maxDelta = 0;
+    int maxDeltaIdx = -1;
+    int maxDeltaBaseIdx = -1;
+    int baseIdx = -1;
+
+    for (int i = 0; i < points.size(); i++) {
+      CompactDataPoint cp = points.get(i);
+      if (cp.valueCount() > 1) {
+        return;
+      }
+      if (!isNumeric[i]) {
+        continue;
+      }
+      double currVal = parsedVals[i];
+      if (baseIdx >= 0 && isNumeric[baseIdx]) {
+        double baseVal = parsedVals[baseIdx];
+        double currDelta =
+            baseVal == 0 ? currVal / SMALL_NUMBER : (currVal - baseVal) / Math.abs(baseVal);
+        if (Math.abs(maxDelta) < Math.abs(currDelta)) {
+          maxDelta = currDelta;
+          maxDeltaIdx = i;
+          maxDeltaBaseIdx = baseIdx;
+        }
+      }
+      baseIdx = i;
+    }
+
+    String counterKey;
+    if (Math.abs(maxDelta) > 5) {
+      counterKey = "StatsCheck_MaxPercentFluctuationGreaterThan500";
+      out.countPct500++;
+    } else if (Math.abs(maxDelta) > 1) {
+      counterKey = "StatsCheck_MaxPercentFluctuationGreaterThan100";
+      out.countPct100++;
+    } else {
+      return;
+    }
+
+    StatValidationEntry entry =
+        StatValidationEntry.newBuilder()
+            .setCounterKey(counterKey)
+            .addProblemPoints(points.get(maxDeltaBaseIdx).toDataPoint())
+            .addProblemPoints(points.get(maxDeltaIdx).toDataPoint())
+            .setPercentDifference(Math.round(maxDelta * 10000) / 100.0)
+            .build();
+    out.addEntry(entry);
   }
 
   // This feature is not within check() because it uses ExistenceChecker instead
@@ -282,76 +901,57 @@ public class StatChecker {
 
   // Only extract series information for a statVarObservation node that is about a sample place.
   public boolean shouldExtractSeriesInfo(String placeDcid) {
-    if (placeDcid.isEmpty()) return false;
+    if (placeDcid == null || placeDcid.isEmpty()) return false;
 
-    String placekey = getSamplePlacesKey(placeDcid);
-
-    // If shouldGenerateSamplePlaces is true, and the bucket that the placekey
-    // belongs has empty space, the sample place will be added to the
-    // samplePlaces map
-    if (shouldGenerateSamplePlaces) {
-      samplePlaces.computeIfAbsent(placekey, k -> new HashSet<>());
-
-      // If the the bucket has space, add the sample place
-      if (samplePlacesBucketHasSpace(placeDcid, placekey)) {
-        samplePlaces.get(placekey).add(placeDcid);
-      }
+    if (!shouldGenerateSamplePlaces) {
+      Set<String> received = samplePlaces.get(RECEIVED_SAMPLE_PLACES_KEY);
+      return received != null && received.contains(placeDcid);
     }
 
-    return samplePlaces.get(placekey).contains(placeDcid);
-  }
-
-  // Returns true if the bucket for this places key is not full.
-  private boolean samplePlacesBucketHasSpace(String placeDcid, String placekey) {
-    boolean bucketNotFull = samplePlaces.get(placekey).size() < getSamplePlaceBucketSize(placeDcid);
-    return bucketNotFull;
-  }
-
-  // Given a place dcid, returns the namespace of the place
-  private String getNamespaceOfPlaceName(String placeDcid) {
-    String namespace = "";
-
-    int namespaceSplit = placeDcid.indexOf(PLACE_NAMESPACE_DELIMITER);
-    if (namespaceSplit >= 0) {
-      namespace = placeDcid.substring(0, namespaceSplit);
-    }
-    return namespace;
-  }
-
-  // Given a place dcid, returns whether we want to bucket it by its length
-  private boolean isPlaceBucketedByLength(String placeDcid) {
-    String namespace = getNamespaceOfPlaceName(placeDcid);
-    return TYPE_INFERRED_PLACE_NAMESPACES.contains(namespace);
-  }
-
-  // Given a place dcid, returns the key in the samplePlaces map
-  // if should not generate sample places, simply returns RECEIVED_SAMPLE_PLACES_KEY
-  // otherwise, checks if it is to be bucketed by length and returns
-  // the appropriate samplePlaces map key.
-  private String getSamplePlacesKey(String placeDcid) {
-    if (shouldGenerateSamplePlaces) {
-      boolean bucketByLength = isPlaceBucketedByLength(placeDcid);
-      String placeNamespace = getNamespaceOfPlaceName(placeDcid);
-
-      if (bucketByLength) {
-        return placeNamespace + placeDcid.length();
-      } else {
-        return placeNamespace;
-      }
+    int slash = placeDcid.indexOf(PLACE_NAMESPACE_DELIMITER);
+    String placeKey;
+    int bucketCap;
+    if (slash == 5 && placeDcid.regionMatches(0, "geoId", 0, 5)) {
+      placeKey = geoIdBucketKey(placeDcid.length());
+      bucketCap = MAX_PLACES_FOR_TYPE_INFERRED_NS;
+    } else if (slash == 4 && placeDcid.regionMatches(0, "nuts", 0, 4)) {
+      placeKey = nutsBucketKey(placeDcid.length());
+      bucketCap = MAX_PLACES_FOR_TYPE_INFERRED_NS;
+    } else if (slash <= 0) {
+      placeKey = "";
+      bucketCap = MAX_PLACES_FOR_TYPELESS_NS;
     } else {
-      return RECEIVED_SAMPLE_PLACES_KEY;
+      placeKey = placeDcid.substring(0, slash);
+      bucketCap = MAX_PLACES_FOR_TYPELESS_NS;
     }
+
+    // Fast path if this bucket is already full and finalized.
+    Set<String> fullSet = finalizedFullBuckets.get(placeKey);
+    if (fullSet != null) {
+      return fullSet.contains(placeDcid);
+    }
+
+    Set<String> bucket = samplePlaces.computeIfAbsent(placeKey, k -> new HashSet<>());
+    if (bucket.contains(placeDcid)) {
+      return true;
+    }
+    if (bucket.size() < bucketCap) {
+      bucket.add(placeDcid);
+      if (bucket.size() >= bucketCap) {
+        finalizedFullBuckets.putIfAbsent(placeKey, Set.copyOf(bucket));
+      }
+      return true;
+    }
+    finalizedFullBuckets.putIfAbsent(placeKey, Set.copyOf(bucket));
+    return false;
   }
 
-  // Given a place dcid, returns the size of the bucket it should hold in
-  // the samplePlaces map.
-  private int getSamplePlaceBucketSize(String placeDcid) {
-    boolean bucketByLength = isPlaceBucketedByLength(placeDcid);
-    if (bucketByLength) {
-      return MAX_PLACES_FOR_TYPE_INFERRED_NS;
-    } else {
-      return MAX_PLACES_FOR_TYPELESS_NS;
-    }
+  static String geoIdBucketKey(int length) {
+    return length < CACHED_KEY_MAX_LEN ? GEOID_BUCKET_KEYS[length] : "geoId" + length;
+  }
+
+  static String nutsBucketKey(int length) {
+    return length < CACHED_KEY_MAX_LEN ? NUTS_BUCKET_KEYS[length] : "nuts" + length;
   }
 
   protected static void checkSeriesTypeInconsistencies(
@@ -528,7 +1128,7 @@ public class StatChecker {
     // inconsistent date granularities.
     for (DataPoint dp : timeSeries) {
       String date = dp.getDate();
-      LocalDateTime dateTime = StringUtil.getValidISO8601Date(date);
+      LocalDateTime dateTime = PlaceSeriesSummary.parseIsoDateCached(date);
       if (dateTime == null) {
         invalidDateCounter.addProblemPoints(dp);
         logCtx.incrementWarningCounterBy(invalidDateCounterKey, 1);
@@ -593,42 +1193,57 @@ public class StatChecker {
 
   // Return false if we have already seen the same StatVarObservation node but with a different
   // value.
-  private boolean checkSvObsValueInconsistency(McfGraph.PropertyValues node) {
-    Hasher hasher = Hashing.farmHashFingerprint64().newHasher();
-    for (String prop : SVOBS_VALUE_KEY_PROPS) {
-      String val = McfUtil.getPropVal(node, prop);
-      if (prop.isEmpty()) {
-        hasher.putString(EMPTY_PROP_STRING, StandardCharsets.UTF_8);
-      } else {
-        hasher.putString(val, StandardCharsets.UTF_8).putInt(val.length());
-      }
-    }
-    Long fp = hasher.hash().asLong();
-    Float val = null;
+  private boolean checkSvObsValueInconsistency(
+      McfGraph.PropertyValues node,
+      long rowSeq,
+      int rowNodeCount,
+      int rowPvCount,
+      boolean countedAsSuccess) {
+    float val;
     try {
       val = Float.parseFloat(McfUtil.getPropVal(node, Vocabulary.VALUE));
     } catch (NumberFormatException e) {
-      // If value is not a float, val will stay as null and this will be handled later.
-    }
-    if (this.svObValues.containsKey(fp) && !this.svObValues.get(fp).equals(val)) {
-      logCtx.addEntry(
-          Level.LEVEL_ERROR,
-          "Sanity_InconsistentSvObsValues",
-          "Found nodes with different values for the same StatVarObservation :: observationAbout: '"
-              + McfUtil.getPropVal(node, Vocabulary.OBSERVATION_ABOUT)
-              + "', variableMeasured: '"
-              + McfUtil.getPropVal(node, Vocabulary.VARIABLE_MEASURED)
-              + "', observationDate: '"
-              + McfUtil.getPropVal(node, Vocabulary.OBSERVATION_DATE)
-              + "', value1: "
-              + this.svObValues.get(fp)
-              + ", value2: "
-              + val,
-          node.getLocationsList());
-      return false;
-    } else {
-      this.svObValues.put(fp, val);
+      // Safely skip non-float NUMBER values (e.g., boolean "true"/"false") without NPE.
       return true;
+    }
+
+    String obsAbout = McfUtil.getPropVal(node, Vocabulary.OBSERVATION_ABOUT);
+    String varMeasured = McfUtil.getPropVal(node, Vocabulary.VARIABLE_MEASURED);
+    String mMethod = McfUtil.getPropVal(node, Vocabulary.MEASUREMENT_METHOD);
+    String obsPeriod = McfUtil.getPropVal(node, Vocabulary.OBSERVATION_PERIOD);
+    String scalingFactor = McfUtil.getPropVal(node, Vocabulary.SCALING_FACTOR);
+    String unit = McfUtil.getPropVal(node, Vocabulary.UNIT);
+    String obsDate = McfUtil.getPropVal(node, Vocabulary.OBSERVATION_DATE);
+
+    long fp =
+        legacyFpBuf.compute(
+            obsAbout, varMeasured, mMethod, obsPeriod, scalingFactor, unit, obsDate);
+    int floatBits = SvObsConsistencyIndex.floatToCanonicalBits(val);
+
+    String file = "FileNotSet.idk";
+    long lineNumber = -1L;
+    if (node.getLocationsCount() > 0) {
+      Location loc = node.getLocations(0);
+      file = loc.getFile();
+      lineNumber = loc.getLineNumber();
+    }
+
+    try {
+      return consistencyIndex.checkOrSpill(
+          fp,
+          floatBits,
+          rowSeq,
+          placeDict.getOrAdd(obsAbout),
+          svDict.getOrAdd(varMeasured),
+          dateDict.getOrAdd(obsDate),
+          fileDict.getOrAdd(file),
+          lineNumber,
+          rowNodeCount,
+          rowPvCount,
+          countedAsSuccess,
+          logCtx);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed spilling StatVarObservation consistency state", e);
     }
   }
 
@@ -649,21 +1264,24 @@ public class StatChecker {
   }
 
   private synchronized void extractStatVarInfoFromNode(McfGraph.PropertyValues node) {
-    // TODO (chejennifer): extract prop value into a struct and pass around instead of looking it up
-    // in multiple places
     String svDcid = McfUtil.getPropVal(node, Vocabulary.VARIABLE_MEASURED);
     if (svDcid.isEmpty()) return;
-    StatVarSummary svMap = svSummaryMap.computeIfAbsent(svDcid, k -> new StatVarSummary());
-    svMap.numObservations++;
-    try {
-      double value = Double.parseDouble(McfUtil.getPropVal(node, Vocabulary.VALUE));
-      svMap.minValue = Math.min(svMap.minValue, value);
-      svMap.maxValue = Math.max(svMap.maxValue, value);
-    } catch (NumberFormatException e) {
-      // Ignore if the value is not a number.
+    StatVarSummary svMap =
+        svSummaryMap.computeIfAbsent(svDcid, k -> new StatVarSummary(placeDict, dateDict));
+    svMap.addObservations(1);
+    String valStr = McfUtil.getPropVal(node, Vocabulary.VALUE);
+    if (!valStr.isEmpty()) {
+      try {
+        double value = Double.parseDouble(valStr);
+        svMap.minValue = Math.min(svMap.minValue, value);
+        svMap.maxValue = Math.max(svMap.maxValue, value);
+      } catch (NumberFormatException e) {
+        // Ignore if the value is not a number.
+      }
     }
-    svMap.dates.add(McfUtil.getPropVal(node, Vocabulary.OBSERVATION_DATE));
-    svMap.places.add(McfUtil.getPropVal(node, Vocabulary.OBSERVATION_ABOUT));
+    String obsDate = McfUtil.getPropVal(node, Vocabulary.OBSERVATION_DATE);
+    svMap.addDate(dateDict.getOrAdd(obsDate), obsDate);
+    svMap.addPlaceId(placeDict.getOrAdd(McfUtil.getPropVal(node, Vocabulary.OBSERVATION_ABOUT)));
     svMap.mMethods.add(McfUtil.getPropVal(node, Vocabulary.MEASUREMENT_METHOD));
     svMap.units.add(McfUtil.getPropVal(node, Vocabulary.UNIT));
     svMap.scalingFactors.add(McfUtil.getPropVal(node, Vocabulary.SCALING_FACTOR));
