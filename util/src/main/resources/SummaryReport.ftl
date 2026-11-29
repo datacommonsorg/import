@@ -103,7 +103,7 @@
                   <a href="#places--${place}">${(placeSeriesSummary.getPlaceName())!place} (${place})</a>
                 </summary>
                 <ul>
-                  <#list placeSeriesSummary.getStatVarSummaryMap() as sv, svSummary>
+                  <#list placeSeriesSummary.getStatVarDcids() as sv>
                   <li>
                     <a href="#places--${place}--${sv}">${sv}</a>
                   </li>
@@ -282,13 +282,13 @@
           <#list svSummaryMap as sv, svSummary>
             <tr>
               <td><a name="statvars--${sv}" href="#statvars--${sv}">${sv}</a></td>
-              <td>${svSummary.getPlaces()?size}</td>
-              <td>${svSummary.getNumObservations()}</td>
+              <td>${svSummary.getNumPlaces()}</td>
+              <td>${svSummary.getNumObservationsLong()}</td>
               <td>${svSummary.getMinValue()}</td>
               <td>${svSummary.getMaxValue()}</td>
-              <td>${svSummary.getUniqueDates()?size}</td>
-              <td>${svSummary.getUniqueDates()?first!""}</td>
-              <td>${svSummary.getUniqueDates()?last!""}</td>
+              <td>${svSummary.getNumUniqueDates()}</td>
+              <td>${svSummary.getMinDate()}</td>
+              <td>${svSummary.getMaxDate()}</td>
               <td>
                 <#list svSummary.getMMethods() as method>
                 <div>${method}</div>
@@ -344,7 +344,7 @@
                   <#list timeSeries as hash, seriesSummary>
                     <tr>
                       <td><a href="#places--${place}--${sv}" name="places--${place}--${sv}">${sv}</a></td>
-                      <td>${seriesSummary.getTimeSeries()?size}</td>
+                      <td>${seriesSummary.getNumDates()}</td>
                       <td>${seriesSummary.getDatesString()}</td>
                       <td>${seriesSummary.getValueString()}</td>
                       <td>
@@ -359,7 +359,7 @@
                       <td>
                         <div>${seriesSummary.getValidationResult().getObservationPeriod()}</div>
                       </td>
-                      <td style="max-width:none;text-align: -webkit-center;">${seriesSummary.getTimeSeriesSVGChart()}</td>
+                      <td style="max-width:none;text-align: -webkit-center;"><#if chartLookup??>${chartLookup.getChart(seriesSummary)}<#else>${seriesSummary.getTimeSeriesSVGChart()}</#if></td>
                     </tr>
                   </#list>
                 </#list>
