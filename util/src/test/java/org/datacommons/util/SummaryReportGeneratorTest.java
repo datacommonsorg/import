@@ -148,6 +148,32 @@ public class SummaryReportGeneratorTest {
       System.err.printf(
           "[SummaryReportGenerator 80 SVGs] 1-thread=%.1f ms, 8-threads=%.1f ms%n",
           singleMs, parallelMs);
+
+      // Verify bounded lookahead window stays <= min(MAX_CHART_LOOKAHEAD, 4 * threads) even when
+      // total series (80) exceeds window size (e.g. 4 threads -> window 16).
+      System.setProperty(SummaryReportGenerator.CHART_RENDER_THREADS_PROP, "4");
+      try (SummaryReportGenerator.ChartLookup lookup =
+          SummaryReportGenerator.createStreamingChartLookup(sc.getPlaceSeriesSummaryMap())) {
+        assertEquals(16, lookup.getWindowSize());
+        assertEquals(16, lookup.getInFlightCount());
+        int fetched = 0;
+        for (PlaceSeriesSummary ps : sc.getPlaceSeriesSummaryMap().values()) {
+          for (var seriesMap : ps.getSvSeriesSummaryMap().values()) {
+            for (PlaceSeriesSummary.SeriesSummary s : seriesMap.values()) {
+              String svg = lookup.getChart(s);
+              assertTrue(svg.contains("<svg "));
+              assertTrue(lookup.getInFlightCount() <= lookup.getWindowSize());
+              fetched++;
+              if (fetched == 25) {
+                break;
+              }
+            }
+            if (fetched == 25) break;
+          }
+          if (fetched == 25) break;
+        }
+        assertEquals(25, fetched);
+      }
     } finally {
       if (prevThreads == null) {
         System.clearProperty(SummaryReportGenerator.CHART_RENDER_THREADS_PROP);

@@ -48,6 +48,12 @@ final class StatsBridge {
     }
   }
 
+  void configureSpillFinalizeThreads(int maxThreads) {
+    if (statChecker != null) {
+      statChecker.setSpillFinalizeThreads(maxThreads);
+    }
+  }
+
   /** Creates a worker-local accumulator for one chunk. */
   ChunkAccumulator newChunkAccumulator() {
     return new ChunkAccumulator(statChecker != null ? statChecker.newChunkStats() : null);

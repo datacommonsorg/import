@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.io.FilenameUtils;
 import org.apache.logging.log4j.LogManager;
@@ -67,6 +68,11 @@ final class ParallelTableProcessor {
   private static final Charset DEFAULT_CHARSET = Charset.defaultCharset();
   private static final int WORKER_WRITER_BUFFER_CHARS = 32 * 1024;
   private static final int CANCEL_CHECK_INTERVAL = 256;
+  static final int MAX_IN_FLIGHT_CHUNKS = 24;
+  static final long DEFAULT_MAX_IN_FLIGHT_BYTES =
+      Long.getLong("dc.import.maxInFlightBytes", 384L * 1024L * 1024L);
+  private static final int BYTE_BUDGET_UNIT_BYTES = 64 * 1024;
+  private static final int MIN_SCALED_CHUNK_BYTES = 256 * 1024;
 
   private final Args args;
   private final ExecutorService execService;
@@ -123,16 +129,57 @@ final class ParallelTableProcessor {
   }
 
   /**
+   * Scales input chunk size down for multi-entity TMCFs (which amplify CSV bytes into multiple MCF
+   * nodes per row) and tight JVM heaps, while preserving smaller explicitly configured chunk sizes
+   * (e.g. tests or {@code -Ddc.import.csvChunkBytes}).
+   */
+  static int computeEffectiveChunkBytes(
+      int configuredChunkBytes, int entityCount, long maxHeapBytes) {
+    int configured = Math.max(1, configuredChunkBytes);
+    int entities = Math.max(1, entityCount);
+    int floor = Math.min(configured, MIN_SCALED_CHUNK_BYTES);
+    int scaled = configured / entities;
+    if (maxHeapBytes > 0L) {
+      long heapScaled = maxHeapBytes / 512L;
+      if (heapScaled < scaled) {
+        scaled = (int) Math.max(1L, heapScaled);
+      }
+    }
+    return Math.max(floor, Math.min(configured, scaled));
+  }
+
+  /** Computes the maximum total in-flight serialized byte budget for the chunk pipeline. */
+  static long computeInFlightByteBudget(long maxHeapBytes) {
+    long configuredMax = Math.max(16L * 1024L * 1024L, DEFAULT_MAX_IN_FLIGHT_BYTES);
+    if (maxHeapBytes <= 0L) {
+      return configuredMax;
+    }
+    long heapQuarter = Math.max(16L * 1024L * 1024L, maxHeapBytes / 4L);
+    return Math.min(configuredMax, heapQuarter);
+  }
+
+  /**
    * Computes a bounded in-flight chunk window: at least 4, nominally {@code 2 * numThreads}, capped
-   * intelligently by available JVM heap and an upper bound of 256 so huge {@code -n} values cannot
-   * exhaust RAM.
+   * at {@link #MAX_IN_FLIGHT_CHUNKS} (24) and by the in-flight byte budget so large {@code -n}
+   * values or high-expansion templates cannot spike memory.
    */
   static int computeMaxInFlightChunks(int numThreads, long maxHeapBytes, int chunkBytes) {
-    int desired = Math.max(4, 2 * Math.max(1, numThreads));
-    long estBytesPerChunk = Math.max(1L, 5L * Math.max(1L, chunkBytes));
-    long heapCap = Math.max(4L, (maxHeapBytes / 4L) / estBytesPerChunk);
-    int cap = (int) Math.min(256L, heapCap);
-    return Math.max(4, Math.min(desired, cap));
+    return computeMaxInFlightChunks(numThreads, maxHeapBytes, chunkBytes, 6);
+  }
+
+  static int computeMaxInFlightChunks(
+      int numThreads, long maxHeapBytes, int chunkBytes, int expansionFactor) {
+    int desired = Math.min(MAX_IN_FLIGHT_CHUNKS, Math.max(4, 2 * Math.max(1, numThreads)));
+    long estBytesPerChunk =
+        Math.max(1L, (long) Math.max(1, expansionFactor) * Math.max(1L, chunkBytes));
+    long budgetBytes = computeInFlightByteBudget(maxHeapBytes);
+    long budgetCap = Math.max(4L, budgetBytes / estBytesPerChunk);
+    return Math.max(4, (int) Math.min(desired, budgetCap));
+  }
+
+  private static int bytesToBudgetUnits(long bytes, int maxUnits) {
+    long units = (Math.max(1L, bytes) + BYTE_BUDGET_UNIT_BYTES - 1L) / BYTE_BUDGET_UNIT_BYTES;
+    return (int) Math.max(1L, Math.min(maxUnits, units));
   }
 
   boolean hasCompletedAnyCsv() {
@@ -194,6 +241,14 @@ final class ParallelTableProcessor {
   private void processTablesSingleThreaded(CompiledTmcf compiledTmcf, List<File> csvFiles)
       throws IOException, Processor.DCTooManyFailuresException, InterruptedException {
     char delimiter = args.fileGroup.delimiter();
+    int entityCount = Math.max(1, compiledTmcf.getEntityCount());
+    int effectiveChunkBytes =
+        computeEffectiveChunkBytes(chunkBytes, entityCount, Runtime.getRuntime().maxMemory());
+    int estOutputHint =
+        (int)
+            Math.max(
+                4096L,
+                Math.min(32L * 1024L * 1024L, (long) effectiveChunkBytes * 4L * entityCount));
     AtomicBoolean cancelled = new AtomicBoolean(false);
     CommitterState committer = new CommitterState();
     long seq = 0;
@@ -202,7 +257,8 @@ final class ParallelTableProcessor {
       for (int fileIdx = 0; fileIdx < csvFiles.size(); fileIdx++) {
         File csvFile = csvFiles.get(fileIdx);
         logger.info("Checking CSV " + csvFile.getPath());
-        try (CsvChunkSplitter splitter = new CsvChunkSplitter(csvFile, delimiter, chunkBytes)) {
+        try (CsvChunkSplitter splitter =
+            new CsvChunkSplitter(csvFile, delimiter, effectiveChunkBytes)) {
           CsvChunkSplitter.HeaderResult header = splitter.readHeader();
           if (header.requiresFallback) {
             CompletedChunk fallbackResult =
@@ -223,7 +279,16 @@ final class ParallelTableProcessor {
           CsvChunkSplitter.CsvChunk chunk;
           while ((chunk = splitter.nextChunk(fileIdx, seq)) != null) {
             CompletedChunk done =
-                processCsvBodyChunk(seq++, fileIdx, csvFile, bound, chunk, cancelled);
+                processCsvBodyChunk(
+                    seq++,
+                    fileIdx,
+                    csvFile,
+                    bound,
+                    chunk,
+                    effectiveChunkBytes,
+                    entityCount,
+                    estOutputHint,
+                    cancelled);
             committer.commit(done);
           }
           committer.commit(CompletedChunk.fileEnd(seq++, fileIdx, csvFile));
@@ -242,9 +307,27 @@ final class ParallelTableProcessor {
   private void processTablesParallel(CompiledTmcf compiledTmcf, List<File> csvFiles)
       throws IOException, Processor.DCTooManyFailuresException, InterruptedException {
     char delimiter = args.fileGroup.delimiter();
+    int entityCount = Math.max(1, compiledTmcf.getEntityCount());
+    long maxHeapBytes = Runtime.getRuntime().maxMemory();
+    int effectiveChunkBytes = computeEffectiveChunkBytes(chunkBytes, entityCount, maxHeapBytes);
     int maxInFlight =
-        computeMaxInFlightChunks(args.numThreads, Runtime.getRuntime().maxMemory(), chunkBytes);
+        computeMaxInFlightChunks(
+            args.numThreads, maxHeapBytes, effectiveChunkBytes, Math.max(6, 6 * entityCount));
+    long budgetBytes = computeInFlightByteBudget(maxHeapBytes);
+    int totalBudgetUnits =
+        (int) Math.max(4L, Math.min(Integer.MAX_VALUE / 2, budgetBytes / BYTE_BUDGET_UNIT_BYTES));
+    int initialEstOutBytes =
+        (int)
+            Math.max(
+                4096L,
+                Math.min(32L * 1024L * 1024L, (long) effectiveChunkBytes * 4L * entityCount));
+    AtomicInteger estOutputBytes = new AtomicInteger(initialEstOutBytes);
+    AtomicInteger observedChunkUnits =
+        new AtomicInteger(
+            bytesToBudgetUnits((long) initialEstOutBytes + effectiveChunkBytes, totalBudgetUnits));
+
     Semaphore inFlightPermits = new Semaphore(maxInFlight);
+    Semaphore byteBudget = new Semaphore(totalBudgetUnits);
     LinkedBlockingQueue<CompletedChunk> completedQueue = new LinkedBlockingQueue<>();
     AtomicBoolean cancelled = new AtomicBoolean(false);
     AtomicReference<Throwable> readerFailure = new AtomicReference<>();
@@ -259,13 +342,25 @@ final class ParallelTableProcessor {
                   File csvFile = csvFiles.get(fileIdx);
                   logger.info("Checking CSV " + csvFile.getPath());
                   try (CsvChunkSplitter splitter =
-                      new CsvChunkSplitter(csvFile, delimiter, chunkBytes)) {
+                      new CsvChunkSplitter(csvFile, delimiter, effectiveChunkBytes)) {
                     CsvChunkSplitter.HeaderResult header = splitter.readHeader();
                     if (header.requiresFallback) {
                       final long taskSeq = seq++;
                       final int fIdx = fileIdx;
+                      final int reservedUnits =
+                          Math.max(1, Math.min(totalBudgetUnits, observedChunkUnits.get()));
                       inFlightPermits.acquire();
+                      boolean acquiredBytes = false;
+                      try {
+                        byteBudget.acquire(reservedUnits);
+                        acquiredBytes = true;
+                      } finally {
+                        if (!acquiredBytes) {
+                          inFlightPermits.release();
+                        }
+                      }
                       if (cancelled.get()) {
+                        byteBudget.release(reservedUnits);
                         inFlightPermits.release();
                         break;
                       }
@@ -274,6 +369,7 @@ final class ParallelTableProcessor {
                               () ->
                                   runWorkerSafe(
                                       taskSeq,
+                                      reservedUnits,
                                       cancelled,
                                       completedQueue,
                                       () ->
@@ -316,8 +412,21 @@ final class ParallelTableProcessor {
                       final long taskSeq = seq++;
                       final int fIdx = fileIdx;
                       final CsvChunkSplitter.CsvChunk bodyChunk = chunk;
+                      final int reservedUnits =
+                          Math.max(1, Math.min(totalBudgetUnits, observedChunkUnits.get()));
+                      final int outputHint = estOutputBytes.get();
                       inFlightPermits.acquire();
+                      boolean acquiredBytes = false;
+                      try {
+                        byteBudget.acquire(reservedUnits);
+                        acquiredBytes = true;
+                      } finally {
+                        if (!acquiredBytes) {
+                          inFlightPermits.release();
+                        }
+                      }
                       if (cancelled.get()) {
+                        byteBudget.release(reservedUnits);
                         inFlightPermits.release();
                         break;
                       }
@@ -326,11 +435,19 @@ final class ParallelTableProcessor {
                               () ->
                                   runWorkerSafe(
                                       taskSeq,
+                                      reservedUnits,
                                       cancelled,
                                       completedQueue,
                                       () ->
                                           processCsvBodyChunk(
-                                              taskSeq, fIdx, csvFile, bound, bodyChunk,
+                                              taskSeq,
+                                              fIdx,
+                                              csvFile,
+                                              bound,
+                                              bodyChunk,
+                                              effectiveChunkBytes,
+                                              entityCount,
+                                              outputHint,
                                               cancelled))));
                       // Periodically prune completed futures so the list stays small on huge files.
                       if (submitted.size() >= maxInFlight * 2) {
@@ -388,6 +505,7 @@ final class ParallelTableProcessor {
     HashMap<Long, CompletedChunk> reorderBuffer = new HashMap<>(maxInFlight * 2);
     long nextExpectedSeq = 0;
     long totalSeqCount = -1L;
+    boolean hasObservedChunk = false;
 
     try {
       while (totalSeqCount < 0 || nextExpectedSeq < totalSeqCount) {
@@ -400,6 +518,9 @@ final class ParallelTableProcessor {
           totalSeqCount = item.seq;
         } else if (item.error != null) {
           cancelled.set(true);
+          if (item.reservedByteUnits > 0) {
+            byteBudget.release(item.reservedByteUnits);
+          }
           inFlightPermits.release();
           throw wrapWorkerError(item.error);
         } else {
@@ -410,7 +531,41 @@ final class ParallelTableProcessor {
           CompletedChunk next = reorderBuffer.remove(nextExpectedSeq++);
           try {
             committer.commit(next);
+            if (next.kind == ChunkKind.DATA
+                && next.inputBytes >= Math.max(1, effectiveChunkBytes / 4)) {
+              int outBytes =
+                  (next.successBytes != null ? next.successBytes.length() : 0)
+                      + (next.failureBytes != null ? next.failureBytes.length() : 0);
+              if (outBytes > 0) {
+                long projectedOut =
+                    Math.max(
+                        (long) outBytes,
+                        ((long) outBytes * effectiveChunkBytes) / Math.max(1, next.inputBytes));
+                int hintedBuf =
+                    (int)
+                        Math.max(
+                            4096L,
+                            Math.min(
+                                32L * 1024L * 1024L, projectedOut + (projectedOut >>> 3) + 4096L));
+                // Account for serialized output buffer + ~25% ChunkStats overhead + input bytes.
+                long totalRetained = projectedOut + (projectedOut >>> 2) + effectiveChunkBytes;
+                int nextUnits = bytesToBudgetUnits(totalRetained, totalBudgetUnits);
+                if (!hasObservedChunk) {
+                  hasObservedChunk = true;
+                  estOutputBytes.set(hintedBuf);
+                  observedChunkUnits.set(nextUnits);
+                } else {
+                  int prevBuf = estOutputBytes.get();
+                  estOutputBytes.set((int) (((long) prevBuf * 3L + hintedBuf) / 4L));
+                  int prevUnits = observedChunkUnits.get();
+                  observedChunkUnits.set(Math.max(1, (prevUnits * 3 + nextUnits) / 4));
+                }
+              }
+            }
           } finally {
+            if (next.reservedByteUnits > 0) {
+              byteBudget.release(next.reservedByteUnits);
+            }
             inFlightPermits.release();
           }
         }
@@ -469,18 +624,25 @@ final class ParallelTableProcessor {
 
   private static void runWorkerSafe(
       long seq,
+      int reservedByteUnits,
       AtomicBoolean cancelled,
       LinkedBlockingQueue<CompletedChunk> completedQueue,
       ChunkWork work) {
     if (cancelled.get()) {
-      completedQueue.offer(CompletedChunk.cancelled(seq));
+      CompletedChunk c = CompletedChunk.cancelled(seq);
+      c.reservedByteUnits = reservedByteUnits;
+      completedQueue.offer(c);
       return;
     }
     try {
-      completedQueue.put(work.run());
+      CompletedChunk done = work.run();
+      done.reservedByteUnits = reservedByteUnits;
+      completedQueue.put(done);
     } catch (Throwable t) {
       cancelled.set(true);
-      completedQueue.offer(CompletedChunk.error(seq, t));
+      CompletedChunk err = CompletedChunk.error(seq, t);
+      err.reservedByteUnits = reservedByteUnits;
+      completedQueue.offer(err);
     }
   }
 
@@ -490,15 +652,36 @@ final class ParallelTableProcessor {
       File csvFile,
       CompiledTmcf.BoundTmcf bound,
       CsvChunkSplitter.CsvChunk chunk,
+      int effectiveChunkBytes,
+      int entityCount,
+      int estOutputHint,
       AtomicBoolean cancelled)
       throws IOException, InterruptedException {
     ChunkLog chunkLog = logCtx.newChunkLog();
-    int estBytes = Math.max(4096, Math.min(chunk.length * 4, 32 * 1024 * 1024));
+    int estBytes;
+    if (chunk.length >= effectiveChunkBytes / 2) {
+      estBytes = Math.max(4096, Math.min(estOutputHint, 32 * 1024 * 1024));
+    } else {
+      estBytes =
+          (int)
+              Math.max(
+                  4096L,
+                  Math.min(
+                      (long) chunk.length * 4L * Math.max(1, entityCount), 32L * 1024L * 1024L));
+    }
     try (TmcfCsvParser parser =
         TmcfCsvParser.initForChunk(
             bound, chunk.data, chunk.length, chunk.startingLineNumber, chunkLog)) {
       return processParserRows(
-          parser, bound.getCsvFileName(), seq, fileIndex, csvFile, chunkLog, estBytes, cancelled);
+          parser,
+          bound.getCsvFileName(),
+          seq,
+          fileIndex,
+          csvFile,
+          chunkLog,
+          chunk.length,
+          estBytes,
+          cancelled);
     }
   }
 
@@ -512,7 +695,7 @@ final class ParallelTableProcessor {
         return CompletedChunk.headerFailure(seq, fileIndex, csvFile, chunkLog);
       }
       return processParserRows(
-          parser, csvFile.getName(), seq, fileIndex, csvFile, chunkLog, 16 * 1024, cancelled);
+          parser, csvFile.getName(), seq, fileIndex, csvFile, chunkLog, 0, 16 * 1024, cancelled);
     }
   }
 
@@ -523,6 +706,7 @@ final class ParallelTableProcessor {
       int fileIndex,
       File csvFile,
       ChunkLog chunkLog,
+      int inputBytes,
       int estOutputBytes,
       AtomicBoolean cancelled)
       throws IOException, InterruptedException {
@@ -654,6 +838,7 @@ final class ParallelTableProcessor {
         failureBuf,
         hasAnyRowInNoneMode,
         rowsProcessed,
+        inputBytes,
         chunkGroupedObs,
         deferredSvChecks);
   }
@@ -735,8 +920,12 @@ final class ParallelTableProcessor {
       return;
     }
 
+    int entityCount = Math.max(1, dummyCompiledTmcf.getEntityCount());
+    long maxHeapBytes = Runtime.getRuntime().maxMemory();
+    int effectiveChunkBytes = computeEffectiveChunkBytes(chunkBytes, entityCount, maxHeapBytes);
     int maxInFlight =
-        computeMaxInFlightChunks(args.numThreads, Runtime.getRuntime().maxMemory(), chunkBytes);
+        computeMaxInFlightChunks(
+            args.numThreads, maxHeapBytes, effectiveChunkBytes, Math.max(6, 6 * entityCount));
     Semaphore inFlightPermits = new Semaphore(maxInFlight);
     AtomicBoolean cancelled = new AtomicBoolean(false);
     AtomicReference<Throwable> firstError = new AtomicReference<>();
@@ -748,7 +937,8 @@ final class ParallelTableProcessor {
         if (args.verbose) {
           logger.info("Reading external IDs from CSV " + csvFile.getPath());
         }
-        try (CsvChunkSplitter splitter = new CsvChunkSplitter(csvFile, delimiter, chunkBytes)) {
+        try (CsvChunkSplitter splitter =
+            new CsvChunkSplitter(csvFile, delimiter, effectiveChunkBytes)) {
           CsvChunkSplitter.HeaderResult header = splitter.readHeader();
           if (header.requiresFallback) {
             inFlightPermits.acquire();
@@ -1084,9 +1274,11 @@ final class ParallelTableProcessor {
     final McfTextWriter.ChunkByteBuffer failureBytes;
     final boolean hasAnyRowInNoneMode;
     final long rowsProcessed;
+    final int inputBytes;
     final Map<McfStatVarObsSeries.Key, McfStatVarObsSeries.Builder> groupedObs;
     final List<DeferredSvCheck> deferredSvChecks;
     final Throwable error;
+    int reservedByteUnits;
 
     private CompletedChunk(
         ChunkKind kind,
@@ -1099,6 +1291,7 @@ final class ParallelTableProcessor {
         McfTextWriter.ChunkByteBuffer failureBytes,
         boolean hasAnyRowInNoneMode,
         long rowsProcessed,
+        int inputBytes,
         Map<McfStatVarObsSeries.Key, McfStatVarObsSeries.Builder> groupedObs,
         List<DeferredSvCheck> deferredSvChecks,
         Throwable error) {
@@ -1112,6 +1305,7 @@ final class ParallelTableProcessor {
       this.failureBytes = failureBytes;
       this.hasAnyRowInNoneMode = hasAnyRowInNoneMode;
       this.rowsProcessed = rowsProcessed;
+      this.inputBytes = inputBytes;
       this.groupedObs = groupedObs;
       this.deferredSvChecks = deferredSvChecks;
       this.error = error;
@@ -1128,6 +1322,7 @@ final class ParallelTableProcessor {
           null,
           null,
           false,
+          0,
           0,
           null,
           null,
@@ -1146,6 +1341,7 @@ final class ParallelTableProcessor {
           null,
           false,
           0,
+          0,
           null,
           null,
           null);
@@ -1163,6 +1359,7 @@ final class ParallelTableProcessor {
           null,
           false,
           0,
+          0,
           null,
           null,
           null);
@@ -1178,6 +1375,7 @@ final class ParallelTableProcessor {
         McfTextWriter.ChunkByteBuffer failureBytes,
         boolean hasAnyRowInNoneMode,
         long rowsProcessed,
+        int inputBytes,
         Map<McfStatVarObsSeries.Key, McfStatVarObsSeries.Builder> groupedObs,
         List<DeferredSvCheck> deferredSvChecks) {
       return new CompletedChunk(
@@ -1191,6 +1389,7 @@ final class ParallelTableProcessor {
           failureBytes,
           hasAnyRowInNoneMode,
           rowsProcessed,
+          inputBytes,
           groupedObs,
           deferredSvChecks,
           null);
@@ -1198,7 +1397,20 @@ final class ParallelTableProcessor {
 
     static CompletedChunk cancelled(long seq) {
       return new CompletedChunk(
-          ChunkKind.CANCELLED, seq, -1, null, null, null, null, null, false, 0, null, null, null);
+          ChunkKind.CANCELLED,
+          seq,
+          -1,
+          null,
+          null,
+          null,
+          null,
+          null,
+          false,
+          0,
+          0,
+          null,
+          null,
+          null);
     }
 
     static CompletedChunk pipelineEof(long totalSeqCount) {
@@ -1213,6 +1425,7 @@ final class ParallelTableProcessor {
           null,
           false,
           0,
+          0,
           null,
           null,
           null);
@@ -1220,7 +1433,7 @@ final class ParallelTableProcessor {
 
     static CompletedChunk error(long seq, Throwable t) {
       return new CompletedChunk(
-          ChunkKind.ERROR, seq, -1, null, null, null, null, null, false, 0, null, null, t);
+          ChunkKind.ERROR, seq, -1, null, null, null, null, null, false, 0, 0, null, null, t);
     }
   }
 }

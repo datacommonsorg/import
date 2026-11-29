@@ -193,6 +193,15 @@ public class StatChecker implements Closeable {
     this.consistencyIndex.setSpillDirectory(spillParentDir);
   }
 
+  /**
+   * Configures the upper bound on parallel worker threads used when finalizing spilled SVObs
+   * consistency partitions (overridden by {@link
+   * SvObsConsistencyIndex#SPILL_FINALIZE_THREADS_PROP}).
+   */
+  public void setSpillFinalizeThreads(int maxThreads) {
+    this.consistencyIndex.setMaxFinalizeThreads(maxThreads);
+  }
+
   /** Creates a worker-local, non-thread-safe chunk accumulator for parallel row processing. */
   public ChunkStats newChunkStats() {
     return new ChunkStats(shouldGenerateSamplePlaces, explicitSamplePlaces, finalizedFullBuckets);

@@ -26,11 +26,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.datacommons.proto.Debug.Log.Level;
 
 /**
@@ -56,11 +64,13 @@ public final class SvObsConsistencyIndex implements Closeable {
   public static final String COUNTER_KEY = "Sanity_InconsistentSvObsValues";
   public static final String SPILL_THRESHOLD_PROP = "dc.import.consistencySpillThreshold";
   public static final String SPILL_PARTITIONS_PROP = "dc.import.consistencySpillPartitions";
+  public static final String SPILL_FINALIZE_THREADS_PROP = "dc.import.spillFinalizeThreads";
   public static final int DEFAULT_SPILL_THRESHOLD = 2_000_000;
   public static final int DEFAULT_NUM_PARTITIONS = 128;
+  private static final int DEFAULT_MAX_FINALIZE_THREADS = 4;
 
   private static final int WRITE_BUFFER_BYTES = 16 * 1024;
-  private static final int READ_BUFFER_BYTES = 64 * 1024;
+  private static final int READ_BUFFER_BYTES = 256 * 1024;
   private static final int MAX_RECORD_BYTES = 64;
 
   private static final byte TAG_BASELINE = 0x00;
@@ -153,6 +163,7 @@ public final class SvObsConsistencyIndex implements Closeable {
   private final int partitionMask;
 
   private Path spillParentDir;
+  private int maxFinalizeThreads;
   private PrimitiveLongIntMap tier1Map;
   private boolean spilled;
   private boolean finalized;
@@ -205,6 +216,15 @@ public final class SvObsConsistencyIndex implements Closeable {
 
   public void setSpillDirectory(Path spillParentDir) {
     this.spillParentDir = spillParentDir;
+  }
+
+  /**
+   * Configures the upper bound on worker threads used during {@link
+   * #finalizeConsistencyCheck(LogWrapper)} when scanning spilled partitions (overridden by {@link
+   * #SPILL_FINALIZE_THREADS_PROP}). Pass {@code 0} for auto-detection.
+   */
+  public void setMaxFinalizeThreads(int maxFinalizeThreads) {
+    this.maxFinalizeThreads = Math.max(0, maxFinalizeThreads);
   }
 
   public boolean hasSpilled() {
@@ -312,119 +332,150 @@ public final class SvObsConsistencyIndex implements Closeable {
 
       int remainingExemplars =
           (int) Math.max(0L, LogWrapper.MAX_MESSAGES_PER_COUNTER - tier1InconsistentCount);
+
+      int[] activePartitions = new int[numPartitions];
+      int activeCount = 0;
+      long maxPartRecords = 0;
+      for (int p = 0; p < numPartitions; p++) {
+        Path partPath = partitionPaths[p];
+        if (partPath == null || partitionRecordCounts[p] == 0) {
+          deleteFileQuietly(partPath);
+          partitionPaths[p] = null;
+          continue;
+        }
+        activePartitions[activeCount++] = p;
+        if (partitionRecordCounts[p] > maxPartRecords) {
+          maxPartRecords = partitionRecordCounts[p];
+        }
+      }
+
+      if (activeCount == 0) {
+        return StatChecker.ConsistencyAdjustments.ZERO;
+      }
+
+      final int totalActive = activeCount;
+      int expectedPerPartition = (int) Math.min(1 << 24, Math.max(64L, maxPartRecords));
+      int numWorkers =
+          resolveFinalizeThreads(
+              maxFinalizeThreads,
+              Runtime.getRuntime().maxMemory(),
+              totalActive,
+              expectedPerPartition);
+
+      List<WorkerOutcome> outcomes;
+      AtomicInteger nextIdx = new AtomicInteger(0);
+      AtomicBoolean abort = new AtomicBoolean(false);
+
+      if (numWorkers <= 1) {
+        outcomes =
+            List.of(
+                scanAssignedPartitions(
+                    activePartitions,
+                    totalActive,
+                    nextIdx,
+                    expectedPerPartition,
+                    remainingExemplars,
+                    abort));
+      } else {
+        ExecutorService executor =
+            Executors.newFixedThreadPool(
+                numWorkers,
+                r -> {
+                  Thread t = new Thread(r, "dc-consistency-finalizer");
+                  t.setDaemon(true);
+                  return t;
+                });
+        List<Future<WorkerOutcome>> futures = new ArrayList<>(numWorkers);
+        try {
+          for (int w = 0; w < numWorkers; w++) {
+            futures.add(
+                executor.submit(
+                    () ->
+                        scanAssignedPartitions(
+                            activePartitions,
+                            totalActive,
+                            nextIdx,
+                            expectedPerPartition,
+                            remainingExemplars,
+                            abort)));
+          }
+          outcomes = new ArrayList<>(numWorkers);
+          for (Future<WorkerOutcome> f : futures) {
+            outcomes.add(f.get());
+          }
+        } catch (InterruptedException e) {
+          abort.set(true);
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while finalizing spilled consistency partitions", e);
+        } catch (ExecutionException e) {
+          abort.set(true);
+          Throwable cause = e.getCause();
+          if (cause instanceof IOException) {
+            throw (IOException) cause;
+          }
+          if (cause instanceof RuntimeException) {
+            throw (RuntimeException) cause;
+          }
+          if (cause instanceof Error) {
+            throw (Error) cause;
+          }
+          throw new IOException("Failed while finalizing spilled consistency partitions", cause);
+        } finally {
+          abort.set(true);
+          executor.shutdownNow();
+          boolean interrupted = false;
+          try {
+            while (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+              // Wait until worker file handles close before outer finally deletes spillDir.
+            }
+          } catch (InterruptedException ie) {
+            interrupted = true;
+          }
+          if (interrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
+      }
+
       PriorityQueue<Exemplar> topExemplars =
           remainingExemplars > 0
               ? new PriorityQueue<>(
                   remainingExemplars + 1,
                   Comparator.comparingLong((Exemplar e) -> e.orderSeq).reversed())
               : null;
-
-      long maxPartRecords = 0;
-      for (long count : partitionRecordCounts) {
-        if (count > maxPartRecords) {
-          maxPartRecords = count;
-        }
-      }
-      int expectedPerPartition = (int) Math.min(1 << 24, Math.max(64L, maxPartRecords));
-      PrimitiveLongIntMap partMap = new PrimitiveLongIntMap(expectedPerPartition);
-      CompactLongRowSet failedRowSet = new CompactLongRowSet();
+      CompactLongRowSet globalFailedRowSet = outcomes.size() > 1 ? new CompactLongRowSet() : null;
 
       long failedRows = 0;
       long failedNodes = 0;
       long failedPvs = 0;
       long inconsistentInSpill = 0;
 
-      byte[] readBuf = new byte[READ_BUFFER_BYTES];
-      for (int p = 0; p < numPartitions; p++) {
-        Path partPath = partitionPaths[p];
-        if (partPath == null || partitionRecordCounts[p] == 0) {
-          deleteFileQuietly(partPath);
-          continue;
+      for (int w = 0; w < outcomes.size(); w++) {
+        WorkerOutcome out = outcomes.get(w);
+        inconsistentInSpill += out.inconsistentCount;
+        if (topExemplars != null && out.topExemplars != null) {
+          for (Exemplar ex : out.topExemplars) {
+            offerTopExemplar(topExemplars, remainingExemplars, ex);
+          }
         }
-        partMap.clear();
-        try (PartitionReader reader = new PartitionReader(partPath, readBuf)) {
-          while (reader.hasNext()) {
-            byte tag = reader.readTag();
-            if (tag == TAG_BASELINE) {
-              long fp = reader.readLong();
-              int bits = reader.readInt();
-              partMap.put(fp, bits);
-            } else {
-              boolean countedAsSuccess = (tag & FLAG_COUNTED_AS_SUCCESS) != 0;
-              boolean extended = (tag & FLAG_EXTENDED) != 0;
-              long fp = reader.readLong();
-              int bits = reader.readInt();
-              long orderSeq;
-              long rowSeq;
-              int placeId;
-              int svId;
-              int dateId;
-              int fileId;
-              long lineNumber;
-              int rowNodeCount;
-              int rowPvCount;
-              if (!extended) {
-                orderSeq = reader.readInt() & 0xFFFFFFFFL;
-                rowSeq = reader.readInt() & 0xFFFFFFFFL;
-                placeId = reader.readInt();
-                svId = reader.readUnsignedShort();
-                dateId = reader.readUnsignedShort();
-                fileId = reader.readUnsignedShort();
-                lineNumber = reader.readInt();
-                rowNodeCount = reader.readUnsignedShort();
-                rowPvCount = reader.readUnsignedShort();
-              } else {
-                orderSeq = reader.readLong();
-                rowSeq = reader.readLong();
-                placeId = reader.readInt();
-                svId = reader.readInt();
-                dateId = reader.readInt();
-                fileId = reader.readInt();
-                lineNumber = reader.readLong();
-                rowNodeCount = reader.readInt();
-                rowPvCount = reader.readInt();
-              }
-
-              int status = partMap.putIfAbsentOrCheck(fp, bits);
-              if (status == PrimitiveLongIntMap.EXISTING_DIFFERENT) {
-                inconsistentInSpill++;
-                if (topExemplars != null) {
-                  if (topExemplars.size() < remainingExemplars) {
-                    topExemplars.add(
-                        new Exemplar(
-                            orderSeq,
-                            placeId,
-                            svId,
-                            dateId,
-                            partMap.getLastExistingValue(),
-                            bits,
-                            fileId,
-                            lineNumber));
-                  } else if (orderSeq < topExemplars.peek().orderSeq) {
-                    topExemplars.poll();
-                    topExemplars.add(
-                        new Exemplar(
-                            orderSeq,
-                            placeId,
-                            svId,
-                            dateId,
-                            partMap.getLastExistingValue(),
-                            bits,
-                            fileId,
-                            lineNumber));
-                  }
-                }
-                if (countedAsSuccess && failedRowSet.add(rowSeq)) {
-                  failedRows++;
-                  failedNodes += rowNodeCount;
-                  failedPvs += rowPvCount;
-                }
+        if (out.failedRowLen > 0) {
+          if (globalFailedRowSet == null) {
+            // Single worker already deduplicated rowSeq locally.
+            failedRows += out.failedRowLen;
+            for (int i = 0; i < out.failedRowLen; i++) {
+              failedNodes += out.failedRowNodes[i];
+              failedPvs += out.failedRowPvs[i];
+            }
+          } else {
+            for (int i = 0; i < out.failedRowLen; i++) {
+              if (globalFailedRowSet.add(out.failedRowSeqs[i])) {
+                failedRows++;
+                failedNodes += out.failedRowNodes[i];
+                failedPvs += out.failedRowPvs[i];
               }
             }
           }
         }
-        deleteFileQuietly(partPath);
-        partitionPaths[p] = null;
       }
 
       tier2InconsistentCount = inconsistentInSpill;
@@ -456,6 +507,192 @@ public final class SvObsConsistencyIndex implements Closeable {
           failedRows, failedNodes, failedPvs, inconsistentInSpill);
     } finally {
       close();
+    }
+  }
+
+  static int resolveFinalizeThreads(
+      int configuredMaxThreads,
+      long maxHeapBytes,
+      int nonEmptyPartitions,
+      int expectedPerPartition) {
+    if (nonEmptyPartitions <= 1) {
+      return 1;
+    }
+    String raw = System.getProperty(SPILL_FINALIZE_THREADS_PROP);
+    if (raw != null && !raw.isEmpty()) {
+      try {
+        int parsed = Integer.parseInt(raw.trim());
+        return Math.max(1, Math.min(nonEmptyPartitions, parsed));
+      } catch (NumberFormatException ignored) {
+        // Fall through to auto-detection.
+      }
+    }
+    if (maxHeapBytes > 0L && maxHeapBytes < 1024L * 1024L * 1024L) {
+      return 1;
+    }
+    int base =
+        configuredMaxThreads > 0
+            ? Math.min(DEFAULT_MAX_FINALIZE_THREADS, configuredMaxThreads)
+            : Math.min(
+                DEFAULT_MAX_FINALIZE_THREADS,
+                Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
+    long perThreadBytes =
+        Math.max(
+            1L, PrimitiveLongIntMap.estimateTableBytes(expectedPerPartition) + READ_BUFFER_BYTES);
+    long heapBudget =
+        maxHeapBytes > 0L ? Math.max(perThreadBytes, maxHeapBytes / 6L) : Long.MAX_VALUE;
+    int heapAllowed = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, heapBudget / perThreadBytes));
+    return Math.max(1, Math.min(nonEmptyPartitions, Math.min(base, heapAllowed)));
+  }
+
+  private WorkerOutcome scanAssignedPartitions(
+      int[] activePartitions,
+      int activeCount,
+      AtomicInteger nextIdx,
+      int expectedPerPartition,
+      int remainingExemplars,
+      AtomicBoolean abort)
+      throws IOException {
+    WorkerOutcome outcome = new WorkerOutcome(remainingExemplars);
+    PrimitiveLongIntMap partMap = new PrimitiveLongIntMap(expectedPerPartition);
+    byte[] readBuf = new byte[READ_BUFFER_BYTES];
+
+    int idx;
+    while (!abort.get() && (idx = nextIdx.getAndIncrement()) < activeCount) {
+      int p = activePartitions[idx];
+      Path partPath = partitionPaths[p];
+      if (partPath == null) {
+        continue;
+      }
+      partMap.clear();
+      long recordsRead = 0;
+      try (PartitionReader reader = new PartitionReader(partPath, readBuf)) {
+        while (reader.hasNext()) {
+          if ((recordsRead++ & 4095L) == 0L && abort.get()) {
+            return outcome;
+          }
+          byte tag = reader.readTag();
+          if (tag == TAG_BASELINE) {
+            long fp = reader.readLong();
+            int bits = reader.readInt();
+            partMap.put(fp, bits);
+          } else {
+            boolean countedAsSuccess = (tag & FLAG_COUNTED_AS_SUCCESS) != 0;
+            boolean extended = (tag & FLAG_EXTENDED) != 0;
+            long fp = reader.readLong();
+            int bits = reader.readInt();
+            long orderSeq;
+            long rowSeq;
+            int placeId;
+            int svId;
+            int dateId;
+            int fileId;
+            long lineNumber;
+            int rowNodeCount;
+            int rowPvCount;
+            if (!extended) {
+              orderSeq = reader.readInt() & 0xFFFFFFFFL;
+              rowSeq = reader.readInt() & 0xFFFFFFFFL;
+              placeId = reader.readInt();
+              svId = reader.readUnsignedShort();
+              dateId = reader.readUnsignedShort();
+              fileId = reader.readUnsignedShort();
+              lineNumber = reader.readInt();
+              rowNodeCount = reader.readUnsignedShort();
+              rowPvCount = reader.readUnsignedShort();
+            } else {
+              orderSeq = reader.readLong();
+              rowSeq = reader.readLong();
+              placeId = reader.readInt();
+              svId = reader.readInt();
+              dateId = reader.readInt();
+              fileId = reader.readInt();
+              lineNumber = reader.readLong();
+              rowNodeCount = reader.readInt();
+              rowPvCount = reader.readInt();
+            }
+
+            int status = partMap.putIfAbsentOrCheck(fp, bits);
+            if (status == PrimitiveLongIntMap.EXISTING_DIFFERENT) {
+              outcome.inconsistentCount++;
+              if (outcome.topExemplars != null) {
+                if (outcome.topExemplars.size() < remainingExemplars
+                    || orderSeq < outcome.topExemplars.peek().orderSeq) {
+                  offerTopExemplar(
+                      outcome.topExemplars,
+                      remainingExemplars,
+                      new Exemplar(
+                          orderSeq,
+                          placeId,
+                          svId,
+                          dateId,
+                          partMap.getLastExistingValue(),
+                          bits,
+                          fileId,
+                          lineNumber));
+                }
+              }
+              if (countedAsSuccess) {
+                outcome.recordFailedRow(rowSeq, rowNodeCount, rowPvCount);
+              }
+            }
+          }
+        }
+      }
+      deleteFileQuietly(partPath);
+    }
+    return outcome;
+  }
+
+  private static void offerTopExemplar(
+      PriorityQueue<Exemplar> heap, int maxSize, Exemplar candidate) {
+    if (heap.size() < maxSize) {
+      heap.add(candidate);
+    } else if (candidate.orderSeq < heap.peek().orderSeq) {
+      heap.poll();
+      heap.add(candidate);
+    }
+  }
+
+  private static final class WorkerOutcome {
+    long inconsistentCount;
+    final PriorityQueue<Exemplar> topExemplars;
+    private CompactLongRowSet localFailedRowSet;
+    long[] failedRowSeqs;
+    int[] failedRowNodes;
+    int[] failedRowPvs;
+    int failedRowLen;
+
+    WorkerOutcome(int remainingExemplars) {
+      this.topExemplars =
+          remainingExemplars > 0
+              ? new PriorityQueue<>(
+                  remainingExemplars + 1,
+                  Comparator.comparingLong((Exemplar e) -> e.orderSeq).reversed())
+              : null;
+    }
+
+    void recordFailedRow(long rowSeq, int rowNodeCount, int rowPvCount) {
+      if (localFailedRowSet == null) {
+        localFailedRowSet = new CompactLongRowSet();
+      }
+      if (!localFailedRowSet.add(rowSeq)) {
+        return;
+      }
+      if (failedRowSeqs == null) {
+        failedRowSeqs = new long[16];
+        failedRowNodes = new int[16];
+        failedRowPvs = new int[16];
+      } else if (failedRowLen == failedRowSeqs.length) {
+        int newLen = failedRowSeqs.length << 1;
+        failedRowSeqs = Arrays.copyOf(failedRowSeqs, newLen);
+        failedRowNodes = Arrays.copyOf(failedRowNodes, newLen);
+        failedRowPvs = Arrays.copyOf(failedRowPvs, newLen);
+      }
+      failedRowSeqs[failedRowLen] = rowSeq;
+      failedRowNodes[failedRowLen] = rowNodeCount;
+      failedRowPvs[failedRowLen] = rowPvCount;
+      failedRowLen++;
     }
   }
 

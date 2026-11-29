@@ -277,6 +277,70 @@ public class SvObsConsistencyIndexTest {
   }
 
   @Test
+  public void parallelSpillFinalizationMatchesSequentialAndInMemoryExactly() throws IOException {
+    String prev = System.getProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP);
+    try {
+      RunResult inMem = runComplexWorkload(100_000, 16);
+
+      System.setProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP, "1");
+      RunResult seqSpill = runComplexWorkload(100, 16);
+
+      System.setProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP, "4");
+      RunResult parMidSpill = runComplexWorkload(100, 16);
+      RunResult parFullSpill = runComplexWorkload(0, 16);
+
+      for (RunResult r : List.of(seqSpill, parMidSpill, parFullSpill)) {
+        assertTrue(r.spilled);
+        assertFalse("Spill dir must be deleted after finalize", Files.exists(r.spillDir));
+        assertEquals(inMem.inconsistentCounter, r.inconsistentCounter);
+        assertEquals(inMem.netSuccessRows, r.netSuccessRows);
+        assertEquals(inMem.netSuccessNodes, r.netSuccessNodes);
+        assertEquals(inMem.netSuccessPvs, r.netSuccessPvs);
+        assertEquals(30, r.entries.size());
+        assertEquals(inMem.entries, r.entries);
+      }
+    } finally {
+      if (prev == null) {
+        System.clearProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP);
+      } else {
+        System.setProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP, prev);
+      }
+    }
+  }
+
+  @Test
+  public void resolveFinalizeThreads_respectsHeapAndPropertyCaps() {
+    String prev = System.getProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP);
+    try {
+      System.clearProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP);
+      // Sub-1GB heaps force 1 thread to stay ultra-compact.
+      assertEquals(
+          1, SvObsConsistencyIndex.resolveFinalizeThreads(16, 512L * 1024 * 1024, 128, 100_000));
+      // 4 GB heap caps default at 4 threads even when configuredMaxThreads=16.
+      assertEquals(
+          4,
+          SvObsConsistencyIndex.resolveFinalizeThreads(
+              16, 4L * 1024 * 1024 * 1024, 128, 2_000_000));
+      // Respects explicit -n=1.
+      assertEquals(
+          1,
+          SvObsConsistencyIndex.resolveFinalizeThreads(1, 16L * 1024 * 1024 * 1024, 128, 100_000));
+      // Explicit system property overrides auto cap (still bounded by nonEmptyPartitions).
+      System.setProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP, "6");
+      assertEquals(
+          6, SvObsConsistencyIndex.resolveFinalizeThreads(1, 512L * 1024 * 1024, 128, 100_000));
+      assertEquals(
+          3, SvObsConsistencyIndex.resolveFinalizeThreads(1, 512L * 1024 * 1024, 3, 100_000));
+    } finally {
+      if (prev == null) {
+        System.clearProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP);
+      } else {
+        System.setProperty(SvObsConsistencyIndex.SPILL_FINALIZE_THREADS_PROP, prev);
+      }
+    }
+  }
+
+  @Test
   public void systemPropertySpillThresholdIsHonored() throws IOException {
     String prev = System.getProperty(SvObsConsistencyIndex.SPILL_THRESHOLD_PROP);
     try {

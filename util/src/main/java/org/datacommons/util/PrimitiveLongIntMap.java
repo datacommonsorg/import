@@ -272,6 +272,11 @@ public final class PrimitiveLongIntMap {
     return cap;
   }
 
+  /** Estimates backing-array memory bytes for a table sized for {@code expectedEntries}. */
+  static long estimateTableBytes(int expectedEntries) {
+    return (long) capacityForExpected(expectedEntries) * 12L;
+  }
+
   private static int maxSizeForCapacity(int capacity) {
     return Math.min(capacity - 1, (int) (capacity * MAX_LOAD_FACTOR));
   }

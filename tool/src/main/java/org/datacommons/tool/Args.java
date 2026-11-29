@@ -31,13 +31,15 @@ class Args {
   public boolean checkMeasurementResult = false;
   public boolean includeRuntimeMetadata = true;
 
+  static final int DEFAULT_MAX_AUTO_THREADS = 16;
+
   // Returns the number of worker threads to use. A positive requested value is honored as is
-  // without capping. Otherwise defaults to availableProcessors (at least 1).
+  // without capping. Otherwise defaults to min(16, availableProcessors) (at least 1).
   static int resolveNumThreads(int requested, int numCsvFiles, int availableProcessors) {
     if (requested > 0) {
       return requested;
     }
-    return Math.max(1, availableProcessors);
+    return Math.max(1, Math.min(DEFAULT_MAX_AUTO_THREADS, availableProcessors));
   }
 
   public String toString() {

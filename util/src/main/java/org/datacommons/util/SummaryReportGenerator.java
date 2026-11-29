@@ -19,7 +19,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.datacommons.proto.Debug;
 import org.datacommons.util.PlaceSeriesSummary.SeriesSummary;
 import org.jfree.chart.ChartFactory;
@@ -41,20 +40,112 @@ public class SummaryReportGenerator {
   public static final String SUMMARY_REPORT_CSV = "summary_report.csv";
   public static final String CHART_RENDER_THREADS_PROP = "dc.import.chartRenderThreads";
   private static final int DEFAULT_MAX_CHART_THREADS = 16;
+  static final int MAX_CHART_LOOKAHEAD = 64;
   private static final int WRITER_BUFFER_CHARS = 65536;
 
-  // Lookup helper passed to FreeMarker so pre-rendered SVG charts are retrieved in O(1) by
-  // SeriesSummary identity while keeping a fallback for direct template rendering.
-  public static final class ChartLookup {
-    private final IdentityHashMap<SeriesSummary, String> charts;
+  // Bounded lookahead parallel SVG renderer passed to FreeMarker. Keeps at most MAX_CHART_LOOKAHEAD
+  // rendered SVGs in flight so HTML generation preserves full parallel chart throughput while using
+  // O(1) memory even for tens of thousands of charts.
+  public static final class ChartLookup implements AutoCloseable {
+    private static final class InFlightChart {
+      final SeriesSummary series;
+      final Future<String> future;
 
-    ChartLookup(IdentityHashMap<SeriesSummary, String> charts) {
-      this.charts = charts;
+      InFlightChart(SeriesSummary series, Future<String> future) {
+        this.series = series;
+        this.future = future;
+      }
     }
 
-    public String getChart(SeriesSummary summary) {
-      String svg = charts.get(summary);
-      return svg != null ? svg : summary.getTimeSeriesSVGChart();
+    private final List<SeriesSummary> orderedSeries;
+    private final int windowSize;
+    private final ExecutorService executor;
+    private final ArrayDeque<InFlightChart> queue;
+    private int nextSubmitIdx;
+    private boolean closed;
+
+    ChartLookup(List<SeriesSummary> orderedSeries, int windowSize, ExecutorService executor) {
+      this.orderedSeries = orderedSeries;
+      this.windowSize = windowSize;
+      this.executor = executor;
+      this.queue = new ArrayDeque<>(Math.max(1, windowSize));
+      fillWindow();
+    }
+
+    public String getChart(SeriesSummary summary) throws IOException {
+      if (executor == null || closed) {
+        return summary.getTimeSeriesSVGChart();
+      }
+      InFlightChart head = queue.peekFirst();
+      if (head != null && head.series == summary) {
+        queue.pollFirst();
+        fillWindow();
+        return awaitChart(head.future);
+      }
+      // Fallback if a template or caller ever requests charts out of pre-collected order.
+      for (Iterator<InFlightChart> it = queue.iterator(); it.hasNext(); ) {
+        InFlightChart entry = it.next();
+        if (entry.series == summary) {
+          it.remove();
+          fillWindow();
+          return awaitChart(entry.future);
+        }
+      }
+      return summary.getTimeSeriesSVGChart();
+    }
+
+    int getWindowSize() {
+      return windowSize;
+    }
+
+    int getInFlightCount() {
+      return queue.size();
+    }
+
+    boolean isClosed() {
+      return closed;
+    }
+
+    private void fillWindow() {
+      if (executor == null || closed) {
+        return;
+      }
+      while (queue.size() < windowSize && nextSubmitIdx < orderedSeries.size()) {
+        SeriesSummary target = orderedSeries.get(nextSubmitIdx++);
+        queue.addLast(new InFlightChart(target, executor.submit(target::getTimeSeriesSVGChart)));
+      }
+    }
+
+    private String awaitChart(Future<String> future) throws IOException {
+      try {
+        return future.get();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while rendering summary report charts", e);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof RuntimeException) {
+          throw (RuntimeException) cause;
+        }
+        if (cause instanceof Error) {
+          throw (Error) cause;
+        }
+        throw new IOException("Failed while rendering summary report charts", cause);
+      }
+    }
+
+    @Override
+    public void close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      while (!queue.isEmpty()) {
+        queue.pollFirst().future.cancel(true);
+      }
+      if (executor != null) {
+        executor.shutdownNow();
+      }
     }
   }
 
@@ -341,12 +432,13 @@ public class SummaryReportGenerator {
     data.put("svSummaryMap", safeSvSummaryMap);
     data.put("placeSeriesSummaryMap", safePlaceSeriesMap);
     data.put("runtimeMetadata", runtimeMetadata);
-    data.put("chartLookup", renderChartsInParallel(safePlaceSeriesMap));
 
-    try (Writer file =
-        new BufferedWriter(
-            new FileWriter(Paths.get(outputDir.toString(), SUMMARY_REPORT_HTML).toString()),
-            WRITER_BUFFER_CHARS)) {
+    try (ChartLookup chartLookup = createStreamingChartLookup(safePlaceSeriesMap);
+        Writer file =
+            new BufferedWriter(
+                new FileWriter(Paths.get(outputDir.toString(), SUMMARY_REPORT_HTML).toString()),
+                WRITER_BUFFER_CHARS)) {
+      data.put("chartLookup", chartLookup);
       template.process(data, file);
     }
     try (Writer csvFile =
@@ -357,30 +449,25 @@ public class SummaryReportGenerator {
     }
   }
 
-  static ChartLookup renderChartsInParallel(Map<String, PlaceSeriesSummary> placeSeriesSummaryMap)
-      throws IOException {
+  static ChartLookup createStreamingChartLookup(
+      Map<String, PlaceSeriesSummary> placeSeriesSummaryMap) {
     List<SeriesSummary> allSeries = new ArrayList<>();
     for (PlaceSeriesSummary placeSummary : placeSeriesSummaryMap.values()) {
       for (Map<Long, SeriesSummary> seriesMap : placeSummary.getSvSeriesSummaryMap().values()) {
         allSeries.addAll(seriesMap.values());
       }
     }
-    IdentityHashMap<SeriesSummary, String> rendered = new IdentityHashMap<>(allSeries.size());
     if (allSeries.isEmpty()) {
-      return new ChartLookup(rendered);
+      return new ChartLookup(Collections.emptyList(), 0, null);
     }
 
     int maxThreads = resolveChartRenderThreads();
     int numWorkers = Math.min(maxThreads, allSeries.size());
     if (numWorkers <= 1) {
-      for (SeriesSummary series : allSeries) {
-        rendered.put(series, series.getTimeSeriesSVGChart());
-      }
-      return new ChartLookup(rendered);
+      return new ChartLookup(Collections.emptyList(), 0, null);
     }
 
-    String[] results = new String[allSeries.size()];
-    AtomicInteger nextIndex = new AtomicInteger(0);
+    int windowSize = Math.min(allSeries.size(), Math.min(MAX_CHART_LOOKAHEAD, 4 * numWorkers));
     ExecutorService executor =
         Executors.newFixedThreadPool(
             numWorkers,
@@ -389,47 +476,16 @@ public class SummaryReportGenerator {
               t.setDaemon(true);
               return t;
             });
-    try {
-      List<Future<?>> futures = new ArrayList<>(numWorkers);
-      for (int w = 0; w < numWorkers; w++) {
-        futures.add(
-            executor.submit(
-                () -> {
-                  int idx;
-                  while ((idx = nextIndex.getAndIncrement()) < allSeries.size()) {
-                    results[idx] = allSeries.get(idx).getTimeSeriesSVGChart();
-                  }
-                }));
-      }
-      for (Future<?> f : futures) {
-        f.get();
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IOException("Interrupted while rendering summary report charts", e);
-    } catch (ExecutionException e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof RuntimeException) {
-        throw (RuntimeException) cause;
-      }
-      if (cause instanceof Error) {
-        throw (Error) cause;
-      }
-      throw new IOException("Failed while rendering summary report charts", cause);
-    } finally {
-      executor.shutdownNow();
-    }
-
-    for (int i = 0; i < allSeries.size(); i++) {
-      rendered.put(allSeries.get(i), results[i]);
-    }
-    return new ChartLookup(rendered);
+    return new ChartLookup(allSeries, windowSize, executor);
   }
 
   private static int resolveChartRenderThreads() {
-    int defaultThreads =
-        Math.max(
-            1, Math.min(Runtime.getRuntime().availableProcessors(), DEFAULT_MAX_CHART_THREADS));
+    long maxHeap = Runtime.getRuntime().maxMemory();
+    int heapCap =
+        maxHeap > 0L && maxHeap < 512L * 1024L * 1024L
+            ? 4
+            : (maxHeap > 0L && maxHeap < 1024L * 1024L * 1024L ? 8 : DEFAULT_MAX_CHART_THREADS);
+    int defaultThreads = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), heapCap));
     String raw = System.getProperty(CHART_RENDER_THREADS_PROP);
     if (raw == null || raw.isEmpty()) {
       return defaultThreads;

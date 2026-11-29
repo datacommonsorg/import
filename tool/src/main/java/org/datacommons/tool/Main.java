@@ -130,7 +130,7 @@ public class Main {
       scope = CommandLine.ScopeType.INHERIT,
       description =
           "Specifies the number of concurrent threads used for processing. "
-              + "Defaults to 0, which uses the number of available processors.")
+              + "Defaults to 0, which uses min(16, available processors).")
   public int numThreads;
 
   @CommandLine.Option(

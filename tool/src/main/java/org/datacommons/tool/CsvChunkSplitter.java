@@ -43,7 +43,7 @@ import org.apache.commons.io.input.BOMInputStream;
  */
 final class CsvChunkSplitter implements AutoCloseable {
   static final int DEFAULT_CHUNK_BYTES =
-      Integer.getInteger("dc.import.csvChunkBytes", 4 * 1024 * 1024);
+      Integer.getInteger("dc.import.csvChunkBytes", 2 * 1024 * 1024);
   private static final int FILE_STREAM_BUFFER_BYTES = 256 * 1024;
   private static final int READ_BUF_BYTES = 64 * 1024;
 

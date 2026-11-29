@@ -55,6 +55,11 @@ public final class CompiledTmcf {
     this.anyEntityHasDcidProp = anyEntityHasDcidProp;
   }
 
+  /** Returns the number of template entities generated per CSV row. */
+  public int getEntityCount() {
+    return entities.length;
+  }
+
   /** Parses and compiles a TMCF file once. Thread-safe and reusable across all CSV files. */
   public static CompiledTmcf compile(String tmcfFile, LogWrapper logCtx) throws IOException {
     Mcf.McfGraph tmcf = McfParser.parseTemplateMcfFile(tmcfFile, logCtx);

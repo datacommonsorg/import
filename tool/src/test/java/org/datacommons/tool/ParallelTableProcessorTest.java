@@ -388,18 +388,35 @@ public class ParallelTableProcessorTest {
     assertEquals(
         8,
         ParallelTableProcessor.computeMaxInFlightChunks(
-            4, 8L * 1024 * 1024 * 1024, 4 * 1024 * 1024));
-    // Huge -n=300 on 2 GB heap with 4 MB chunks (~20 MB/chunk) must stay tightly bounded.
+            4, 8L * 1024 * 1024 * 1024, 2 * 1024 * 1024));
+    // Huge -n=300 on 2 GB heap with 4 MB chunks must stay tightly bounded.
     int cappedSmallHeap =
         ParallelTableProcessor.computeMaxInFlightChunks(
             300, 2L * 1024 * 1024 * 1024, 4 * 1024 * 1024);
-    assertTrue("Expected bounded window <= 32, got " + cappedSmallHeap, cappedSmallHeap <= 32);
+    assertTrue(
+        "Expected bounded window <= "
+            + ParallelTableProcessor.MAX_IN_FLIGHT_CHUNKS
+            + ", got "
+            + cappedSmallHeap,
+        cappedSmallHeap <= ParallelTableProcessor.MAX_IN_FLIGHT_CHUNKS);
     assertTrue("Expected window >= 4, got " + cappedSmallHeap, cappedSmallHeap >= 4);
-    // Huge -n=300 on 384 GB heap still capped at 256.
+    // Huge -n=300 on 384 GB heap is capped at MAX_IN_FLIGHT_CHUNKS (24).
     assertEquals(
-        256,
+        ParallelTableProcessor.MAX_IN_FLIGHT_CHUNKS,
         ParallelTableProcessor.computeMaxInFlightChunks(
-            300, 384L * 1024 * 1024 * 1024, 4 * 1024 * 1024));
+            300, 384L * 1024 * 1024 * 1024, 2 * 1024 * 1024));
+    // Multi-entity TMCF scales input chunk size down proportionally (e.g. 4 entities -> 512 KB).
+    assertEquals(
+        512 * 1024,
+        ParallelTableProcessor.computeEffectiveChunkBytes(
+            2 * 1024 * 1024, 4, 24L * 1024 * 1024 * 1024));
+    // Tight 256 MB heap scales 2 MB chunk down to 512 KB.
+    assertEquals(
+        512 * 1024,
+        ParallelTableProcessor.computeEffectiveChunkBytes(2 * 1024 * 1024, 1, 256L * 1024 * 1024));
+    // Explicit tiny test chunk size is preserved verbatim.
+    assertEquals(
+        300, ParallelTableProcessor.computeEffectiveChunkBytes(300, 4, 256L * 1024 * 1024));
   }
 
   @Test

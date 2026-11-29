@@ -232,6 +232,7 @@ public class Processor {
     }
     this.statsBridge = new StatsBridge(statChecker);
     this.statsBridge.configureSpillDirectory(args.outputDir);
+    this.statsBridge.configureSpillFinalizeThreads(args.numThreads);
     this.execService = Executors.newFixedThreadPool(Math.max(1, args.numThreads));
     this.tableProcessor =
         new ParallelTableProcessor(

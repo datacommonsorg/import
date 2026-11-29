@@ -1097,13 +1097,16 @@ final class ParallelMcfProcessor {
     }
 
     void run() throws IOException, Processor.DCTooManyFailuresException, InterruptedException {
+      long maxHeapBytes = Runtime.getRuntime().maxMemory();
+      int effectiveChunkBytes =
+          ParallelTableProcessor.computeEffectiveChunkBytes(chunkBytes, 1, maxHeapBytes);
       if (numThreads <= 1) {
         AtomicBoolean cancelled = new AtomicBoolean(false);
         long seq = 0;
         for (int fileIdx = 0; fileIdx < mcfFiles.size(); fileIdx++) {
           File file = mcfFiles.get(fileIdx);
           consumer.onFileStart(file);
-          try (McfChunkSplitter splitter = new McfChunkSplitter(file, chunkBytes)) {
+          try (McfChunkSplitter splitter = new McfChunkSplitter(file, effectiveChunkBytes)) {
             McfChunkSplitter.McfChunk chunk;
             while ((chunk = splitter.nextChunk(fileIdx, seq++)) != null) {
               T res = worker.process(chunk, cancelled);
@@ -1117,7 +1120,7 @@ final class ParallelMcfProcessor {
 
       int maxInFlight =
           ParallelTableProcessor.computeMaxInFlightChunks(
-              numThreads, Runtime.getRuntime().maxMemory(), chunkBytes);
+              numThreads, maxHeapBytes, effectiveChunkBytes);
       Semaphore inFlightPermits = new Semaphore(maxInFlight);
       LinkedBlockingQueue<PipelineItem<T>> completedQueue = new LinkedBlockingQueue<>();
       AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -1138,7 +1141,8 @@ final class ParallelMcfProcessor {
                     }
                     completedQueue.put(PipelineItem.fileStart(seq++, file));
 
-                    try (McfChunkSplitter splitter = new McfChunkSplitter(file, chunkBytes)) {
+                    try (McfChunkSplitter splitter =
+                        new McfChunkSplitter(file, effectiveChunkBytes)) {
                       McfChunkSplitter.McfChunk chunk;
                       while (!cancelled.get()
                           && (chunk = splitter.nextChunk(fileIdx, seq)) != null) {

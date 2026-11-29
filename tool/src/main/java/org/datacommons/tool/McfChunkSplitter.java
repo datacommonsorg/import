@@ -27,7 +27,7 @@ import java.io.InputStream;
  */
 final class McfChunkSplitter implements AutoCloseable {
   static final int DEFAULT_CHUNK_BYTES =
-      Integer.getInteger("dc.import.mcfChunkBytes", 4 * 1024 * 1024);
+      Integer.getInteger("dc.import.mcfChunkBytes", 2 * 1024 * 1024);
   private static final int FILE_STREAM_BUFFER_BYTES = 256 * 1024;
   private static final int READ_BUF_BYTES = 64 * 1024;
 

@@ -33,10 +33,11 @@ public class ArgsTest {
   }
 
   @Test
-  public void resolveNumThreads_defaultUsesAvailableProcessors() {
-    assertEquals(32, Args.resolveNumThreads(0, 1, 32));
+  public void resolveNumThreads_defaultUsesAvailableProcessorsCappedAtSixteen() {
+    assertEquals(16, Args.resolveNumThreads(0, 1, 32));
     assertEquals(8, Args.resolveNumThreads(0, 42, 8));
-    assertEquals(64, Args.resolveNumThreads(0, 0, 64));
+    assertEquals(16, Args.resolveNumThreads(0, 0, 64));
+    assertEquals(16, Args.resolveNumThreads(0, 1, 16));
   }
 
   @Test
@@ -48,6 +49,6 @@ public class ArgsTest {
   @Test
   public void resolveNumThreads_negativeValueIsTreatedAsDefault() {
     assertEquals(8, Args.resolveNumThreads(-1, 1, 8));
-    assertEquals(16, Args.resolveNumThreads(-5, 42, 16));
+    assertEquals(16, Args.resolveNumThreads(-5, 42, 32));
   }
 }
