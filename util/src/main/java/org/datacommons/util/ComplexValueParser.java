@@ -58,8 +58,8 @@ public class ComplexValueParser {
     this.complexValue = complexValue;
     this.complexNode = complexNode;
     this.logCtx = logCtx;
-    dcid = new String();
-    name = new String();
+    dcid = "";
+    name = "";
   }
 
   public String getDcid() {
@@ -222,10 +222,13 @@ public class ComplexValueParser {
   private boolean parseLatLng(String latStr, String lngStr) {
     double lat, lng;
 
-    if (latStr.toUpperCase().endsWith("N")) {
-      latStr = latStr.substring(0, latStr.length() - 1);
-    } else if (latStr.toUpperCase().endsWith("S")) {
-      latStr = "-" + latStr.substring(0, latStr.length() - 1);
+    if (!latStr.isEmpty()) {
+      char last = latStr.charAt(latStr.length() - 1);
+      if (last == 'N' || last == 'n') {
+        latStr = latStr.substring(0, latStr.length() - 1);
+      } else if (last == 'S' || last == 's') {
+        latStr = "-" + latStr.substring(0, latStr.length() - 1);
+      }
     }
     try {
       lat = Double.parseDouble(latStr);
@@ -247,10 +250,13 @@ public class ComplexValueParser {
       return false;
     }
 
-    if (lngStr.toUpperCase().endsWith("E")) {
-      lngStr = lngStr.substring(0, lngStr.length() - 1);
-    } else if (lngStr.toUpperCase().endsWith("W")) {
-      lngStr = "-" + lngStr.substring(0, lngStr.length() - 1);
+    if (!lngStr.isEmpty()) {
+      char last = lngStr.charAt(lngStr.length() - 1);
+      if (last == 'E' || last == 'e') {
+        lngStr = lngStr.substring(0, lngStr.length() - 1);
+      } else if (last == 'W' || last == 'w') {
+        lngStr = "-" + lngStr.substring(0, lngStr.length() - 1);
+      }
     }
     try {
       lng = Double.parseDouble(lngStr);
