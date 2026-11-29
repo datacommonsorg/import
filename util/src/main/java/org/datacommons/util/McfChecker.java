@@ -664,6 +664,9 @@ public class McfChecker {
   private void submitPropExistenceCheck(
       String prop, String nodeId, Mcf.McfGraph.PropertyValues node)
       throws IOException, InterruptedException {
+    if (existenceChecker.tryFastNodeHit(prop)) {
+      return;
+    }
     LogCb logCb =
         new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
             .setDetail(LogCb.PREF_KEY, prop)
@@ -676,8 +679,11 @@ public class McfChecker {
       String prop, String rawVal, String nodeId, Mcf.McfGraph.PropertyValues node)
       throws IOException, InterruptedException {
     String value = rawVal;
-    if (prop.equals(Vocabulary.MEASUREMENT_METHOD)) {
+    if (prop.equals(Vocabulary.MEASUREMENT_METHOD) && value.contains("dcAggregate/")) {
       value = value.replace("dcAggregate/", "");
+    }
+    if (existenceChecker.tryFastNodeHit(value)) {
+      return;
     }
     LogCb logCb =
         new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
@@ -691,6 +697,9 @@ public class McfChecker {
   private void submitObsAboutExistenceCheck(
       String observationAbout, Mcf.McfGraph.PropertyValues node)
       throws IOException, InterruptedException {
+    if (existenceChecker.tryFastNodeHit(observationAbout)) {
+      return;
+    }
     LogCb logCb =
         new LogCb(logCtx, Debug.Log.Level.LEVEL_ERROR, node)
             .setDetail(LogCb.PREF_KEY, Vocabulary.OBSERVATION_ABOUT)
@@ -702,6 +711,9 @@ public class McfChecker {
   private void submitTripleExistenceCheck(
       String sub, String pred, String obj, String nodeId, Mcf.McfGraph.PropertyValues node)
       throws IOException, InterruptedException {
+    if (existenceChecker.tryFastTripleHit(sub, pred, obj)) {
+      return;
+    }
     LogCb logCb =
         new LogCb(logCtx, Debug.Log.Level.LEVEL_WARNING, node)
             .setDetail(LogCb.SUB_KEY, sub)

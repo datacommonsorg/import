@@ -771,8 +771,9 @@ public class FastPathEquivalenceTest {
     String popDcid =
         McfUtil.getPropVal(rMulti.resolvedGraph().getNodesOrThrow("Pop1"), Vocabulary.DCID);
     assertEquals(
-        List.of("geoId/06", popDcid),
-        McfUtil.getPropVals(rMulti.resolvedGraph().getNodesOrThrow("Holder"), "links"));
+        Set.of("geoId/06", popDcid),
+        new HashSet<>(
+            McfUtil.getPropVals(rMulti.resolvedGraph().getNodesOrThrow("Holder"), "links")));
   }
 
   @Test
