@@ -44,14 +44,26 @@ final class PropertyResolver {
 
   boolean submit(PropertyValues node) {
     if (!McfUtil.isResolvableType(node)) return false;
+    return submitResolvable(node);
+  }
+
+  boolean submitResolvable(PropertyValues node) {
     boolean submitted = false;
     for (Map.Entry<String, Set<String>> propVals : McfUtil.getExternalIds(node).entrySet()) {
       String prop = propVals.getKey();
       Set<String> vals = propVals.getValue();
       Map<String, Set<String>> resolvedProp = resolvedProperties.get(prop);
+      Set<String> unresolvedSet = null;
       for (String val : vals) {
         if (resolvedProp == null || !resolvedProp.containsKey(val)) {
-          unresolvedProperties.computeIfAbsent(prop, k -> ConcurrentHashMap.newKeySet()).add(val);
+          if (unresolvedSet == null) {
+            unresolvedSet = unresolvedProperties.get(prop);
+            if (unresolvedSet == null) {
+              unresolvedSet =
+                  unresolvedProperties.computeIfAbsent(prop, k -> ConcurrentHashMap.newKeySet());
+            }
+          }
+          unresolvedSet.add(val);
           submitted = true;
         }
       }
@@ -77,6 +89,7 @@ final class PropertyResolver {
       }
     }
     CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+    unresolvedProperties.clear();
   }
 
   private void populateResolvedCandidates(String prop, ResolveResponse response) {
