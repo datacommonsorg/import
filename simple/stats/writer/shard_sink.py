@@ -45,16 +45,13 @@ class ShardSink:
   Not thread-safe: the coordinator and each worker process have their own.
   The background thread pool is started on first write so forked worker
   processes each start their own.
+
+  In a dry run, shards are dropped instead of written: the ingestion workflow
+  stops after preprocessing, so nothing reads them.
   """
 
   def __init__(self, jsonld_dir: Dir, dry_run: bool = False) -> None:
-    """
-    Args:
-      jsonld_dir: The run folder that shards are written under.
-      dry_run: Whether to drop shards instead of writing them. In a dry run
-        the ingestion workflow stops after preprocessing, so nothing reads
-        them.
-    """
+    """Writes shards under `jsonld_dir`, or drops them if `dry_run`."""
     self.jsonld_dir = jsonld_dir
     self._dry_run = dry_run
     jsonld_path = jsonld_dir.full_path()
