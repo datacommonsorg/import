@@ -15,6 +15,7 @@
 package org.datacommons.ingestion.pipeline.embedding;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.List;
@@ -29,6 +30,8 @@ import org.apache.beam.sdk.values.TypeDescriptors;
 import org.datacommons.ingestion.pipeline.embedding.EmbeddingSpec.NodeFilterType;
 import org.datacommons.proto.Mcf.McfGraph;
 import org.datacommons.proto.Mcf.McfGraph.PropertyValues;
+import org.datacommons.proto.Mcf.McfGraph.TypedValue;
+import org.datacommons.proto.Mcf.McfGraph.Values;
 import org.datacommons.proto.Mcf.ValueType;
 import org.datacommons.util.McfUtil;
 import org.junit.Rule;
@@ -40,62 +43,36 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class ReadCandidateNodesFnTest {
 
+  private static McfGraph nodeGraph(String dcid, String name, List<String> types) {
+    Values.Builder typeValues = Values.newBuilder();
+    for (String type : types) {
+      typeValues.addTypedValues(
+          TypedValue.newBuilder().setType(ValueType.RESOLVED_REF).setValue(type).build());
+    }
+    return McfGraph.newBuilder()
+        .putNodes(
+            dcid,
+            PropertyValues.newBuilder()
+                .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, dcid))
+                .putPvs("name", McfUtil.newValues(ValueType.TEXT, name))
+                .putPvs("typeOf", typeValues.build())
+                .build())
+        .build();
+  }
+
   private static final McfGraph STAT_VAR_GRAPH =
-      McfGraph.newBuilder()
-          .putNodes(
-              "Count_Person",
-              PropertyValues.newBuilder()
-                  .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "Count_Person"))
-                  .putPvs("name", McfUtil.newValues(ValueType.TEXT, "Total Population"))
-                  .putPvs(
-                      "typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "StatisticalVariable"))
-                  .build())
-          .build();
+      nodeGraph("Count_Person", "Total Population", List.of("StatisticalVariable"));
 
   private static final McfGraph TOPIC_GRAPH =
-      McfGraph.newBuilder()
-          .putNodes(
-              "dc/topic/Health",
-              PropertyValues.newBuilder()
-                  .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "dc/topic/Health"))
-                  .putPvs("name", McfUtil.newValues(ValueType.TEXT, "Health"))
-                  .putPvs("typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "Topic"))
-                  .build())
-          .build();
+      nodeGraph("dc/topic/Health", "Health", List.of("Topic"));
 
-  private static final McfGraph CLASS_GRAPH =
-      McfGraph.newBuilder()
-          .putNodes(
-              "Farm",
-              PropertyValues.newBuilder()
-                  .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "Farm"))
-                  .putPvs("name", McfUtil.newValues(ValueType.TEXT, "Farm"))
-                  .putPvs("typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "Class"))
-                  .build())
-          .build();
+  private static final McfGraph CLASS_GRAPH = nodeGraph("Farm", "Farm", List.of("Class"));
 
   private static final McfGraph PLACE_GRAPH =
-      McfGraph.newBuilder()
-          .putNodes(
-              "country/USA",
-              PropertyValues.newBuilder()
-                  .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "country/USA"))
-                  .putPvs("name", McfUtil.newValues(ValueType.TEXT, "United States"))
-                  .putPvs("typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "Country"))
-                  .build())
-          .build();
+      nodeGraph("country/USA", "United States", List.of("Country"));
 
   private static final McfGraph EMPTY_NAME_GRAPH =
-      McfGraph.newBuilder()
-          .putNodes(
-              "Count_Empty",
-              PropertyValues.newBuilder()
-                  .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "Count_Empty"))
-                  .putPvs("name", McfUtil.newValues(ValueType.TEXT, "   "))
-                  .putPvs(
-                      "typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "StatisticalVariable"))
-                  .build())
-          .build();
+      nodeGraph("Count_Empty", "   ", List.of("StatisticalVariable"));
 
   @Rule public final transient TestPipeline pipeline = TestPipeline.create();
 
@@ -110,7 +87,8 @@ public class ReadCandidateNodesFnTest {
             Map.of(
                 "StatisticalVariable", List.of("subject_id", "name"),
                 "Topic", List.of("subject_id", "name")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     PCollection<McfGraph> graphs =
         pipeline.apply(
@@ -123,7 +101,7 @@ public class ReadCandidateNodesFnTest {
                 EMPTY_NAME_GRAPH));
 
     PCollection<String> candidateIds =
-        ReadCandidateNodesFn.readCandidateNodes(graphs, spec)
+        ReadCandidateNodesFn.readCandidateNodes(graphs, spec, new EmbeddingConfig(List.of(spec)))
             .apply(
                 "ExtractIds",
                 MapElements.into(TypeDescriptors.strings())
@@ -138,17 +116,196 @@ public class ReadCandidateNodesFnTest {
     Set<String> targetTypes = Set.of("StatisticalVariable", "Topic", "Class");
 
     List<McfGraph> extracted =
-        ReadCandidateNodesFn.extractCandidateGraphs(STAT_VAR_GRAPH, targetTypes);
+        ReadCandidateNodesFn.extractCandidateGraphs(
+            STAT_VAR_GRAPH,
+            targetTypes,
+            /* excludedNodeTypes= */ Set.of(),
+            NodeFilterType.NO_FILTER,
+            /* config= */ null);
     assertEquals(1, extracted.size());
     assertEquals("Count_Person", ReadCandidateNodesFn.getSubjectId(extracted.get(0)));
 
-    assertEquals(1, ReadCandidateNodesFn.extractCandidateGraphs(CLASS_GRAPH, targetTypes).size());
+    assertEquals(
+        1,
+        ReadCandidateNodesFn.extractCandidateGraphs(
+                CLASS_GRAPH,
+                targetTypes,
+                /* excludedNodeTypes= */ Set.of(),
+                NodeFilterType.NO_FILTER,
+                /* config= */ null)
+            .size());
 
-    // Non-matching type returns empty
-    assertTrue(ReadCandidateNodesFn.extractCandidateGraphs(PLACE_GRAPH, targetTypes).isEmpty());
-
-    // Empty name returns empty
+    // Excluded types take effect even when targetTypes is non-empty.
+    McfGraph hybridExcluded = nodeGraph("hybrid/1", "Hybrid", List.of("Topic", "Quantity"));
     assertTrue(
-        ReadCandidateNodesFn.extractCandidateGraphs(EMPTY_NAME_GRAPH, targetTypes).isEmpty());
+        ReadCandidateNodesFn.extractCandidateGraphs(
+                hybridExcluded,
+                targetTypes,
+                /* excludedNodeTypes= */ Set.of("Quantity"),
+                NodeFilterType.NO_FILTER,
+                /* config= */ null)
+            .isEmpty());
+
+    // Non-matching type returns empty.
+    assertTrue(
+        ReadCandidateNodesFn.extractCandidateGraphs(
+                PLACE_GRAPH,
+                targetTypes,
+                /* excludedNodeTypes= */ Set.of(),
+                NodeFilterType.NO_FILTER,
+                /* config= */ null)
+            .isEmpty());
+
+    // Empty name returns empty.
+    assertTrue(
+        ReadCandidateNodesFn.extractCandidateGraphs(
+                EMPTY_NAME_GRAPH,
+                targetTypes,
+                /* excludedNodeTypes= */ Set.of(),
+                NodeFilterType.NO_FILTER,
+                /* config= */ null)
+            .isEmpty());
+  }
+
+  @Test
+  public void testReadCandidateNodes_entityTypesFilterBaseDcIncludedList() {
+    EmbeddingSpec typeSpec =
+        new EmbeddingSpec(
+            "type_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            Map.of("Class", List.of("name", "description")),
+            NodeFilterType.ENTITY_TYPES,
+            /* excludedNodeTypes= */ List.of());
+    EmbeddingSpec baseEntitySpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            Map.of("PowerPlant", List.of("name"), "City", List.of("name")),
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
+
+    McfGraph powerPlantClass = nodeGraph("PowerPlant", "Power Plant", List.of("Class"));
+
+    PCollection<McfGraph> graphs =
+        pipeline.apply("CreateClasses", Create.of(powerPlantClass, CLASS_GRAPH, STAT_VAR_GRAPH));
+
+    PCollection<String> candidateIds =
+        ReadCandidateNodesFn.readCandidateNodes(
+                graphs, typeSpec, new EmbeddingConfig(List.of(typeSpec, baseEntitySpec)))
+            .apply(
+                "ExtractIds",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(ReadCandidateNodesFn::getSubjectId));
+
+    PAssert.that(candidateIds).containsInAnyOrder("PowerPlant");
+    pipeline.run();
+  }
+
+  @Test
+  public void testReadCandidateNodes_entityTypesFilterDcpExcludedList() {
+    EmbeddingSpec typeSpec =
+        new EmbeddingSpec(
+            "type_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            Map.of("Class", List.of("name", "description")),
+            NodeFilterType.ENTITY_TYPES,
+            /* excludedNodeTypes= */ List.of());
+    EmbeddingSpec dcpEntitySpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            /* nodeTypes= */ Map.of(),
+            NodeFilterType.NO_FILTER,
+            List.of("Quantity", "StatisticalVariable"));
+
+    McfGraph quantityClass = nodeGraph("Quantity", "Quantity", List.of("Class"));
+    McfGraph customClass = nodeGraph("CustomSite", "Custom Site", List.of("Class"));
+
+    PCollection<McfGraph> graphs =
+        pipeline.apply("CreateDcpClasses", Create.of(CLASS_GRAPH, quantityClass, customClass));
+
+    PCollection<String> candidateIds =
+        ReadCandidateNodesFn.readCandidateNodes(
+                graphs, typeSpec, new EmbeddingConfig(List.of(typeSpec, dcpEntitySpec)))
+            .apply(
+                "ExtractIds",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(ReadCandidateNodesFn::getSubjectId));
+
+    PAssert.that(candidateIds).containsInAnyOrder("Farm", "CustomSite");
+    pipeline.run();
+  }
+
+  @Test
+  public void testReadCandidateNodes_excludedNodeTypesEmbedsAllNonExcluded() {
+    EmbeddingSpec dcpEntitySpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            /* nodeTypes= */ Map.of(),
+            NodeFilterType.NO_FILTER,
+            List.of("StatisticalVariable", "Class", "Topic"));
+
+    McfGraph farmEntity = nodeGraph("farm/1", "Sunny Farm", List.of("Farm"));
+    McfGraph multiTypeWithExcluded =
+        nodeGraph("statvar/hybrid", "Hybrid StatVar", List.of("StatisticalVariable", "Thing"));
+
+    PCollection<McfGraph> graphs =
+        pipeline.apply(
+            "CreateDcpEntities",
+            Create.of(
+                farmEntity,
+                PLACE_GRAPH,
+                STAT_VAR_GRAPH,
+                CLASS_GRAPH,
+                TOPIC_GRAPH,
+                multiTypeWithExcluded,
+                EMPTY_NAME_GRAPH));
+
+    PCollection<String> candidateIds =
+        ReadCandidateNodesFn.readCandidateNodes(
+                graphs, dcpEntitySpec, new EmbeddingConfig(List.of(dcpEntitySpec)))
+            .apply(
+                "ExtractIds",
+                MapElements.into(TypeDescriptors.strings())
+                    .via(ReadCandidateNodesFn::getSubjectId));
+
+    PAssert.that(candidateIds).containsInAnyOrder("farm/1", "country/USA");
+    pipeline.run();
+  }
+
+  @Test
+  public void testMatchesEntityTypesFilter() {
+    EmbeddingConfig baseConfig = EmbeddingConfig.load("embedding/base_dc.json");
+    EmbeddingConfig dcpConfig = EmbeddingConfig.load("embedding/dcp.json");
+    EmbeddingConfig withoutEntitySpec =
+        new EmbeddingConfig(
+            List.of(
+                new EmbeddingSpec(
+                    "type_embedding",
+                    "NodeEmbeddingModel",
+                    "text-embedding-005",
+                    "RETRIEVAL_QUERY",
+                    Map.of("Class", List.of("name")),
+                    NodeFilterType.ENTITY_TYPES,
+                    /* excludedNodeTypes= */ List.of())));
+
+    assertTrue(ReadCandidateNodesFn.matchesEntityTypesFilter("PowerPlant", baseConfig));
+    assertFalse(ReadCandidateNodesFn.matchesEntityTypesFilter("Farm", baseConfig));
+
+    assertTrue(ReadCandidateNodesFn.matchesEntityTypesFilter("Farm", dcpConfig));
+    assertFalse(ReadCandidateNodesFn.matchesEntityTypesFilter("Quantity", dcpConfig));
+
+    assertFalse(ReadCandidateNodesFn.matchesEntityTypesFilter("PowerPlant", withoutEntitySpec));
   }
 }

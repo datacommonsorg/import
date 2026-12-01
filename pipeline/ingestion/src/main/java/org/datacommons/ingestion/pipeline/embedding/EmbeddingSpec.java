@@ -22,12 +22,20 @@ import java.util.Map;
 /**
  * Specification for a single embedding generation setup.
  *
- * <p>Supports the following fields: 1. embedding_label: The label of the embedding, used to
- * identify the embedding 2. modelName: The name of the model to use for embedding generation 3.
- * modelEndpoint: The endpoint of the model to use for embedding generation 4. taskType: The task
- * type for embedding generation 5. nodeTypes: The node types to use for embedding generation, this
- * is a map of node_type with the list of properties to include for the node 6. nodeFilterType: The
- * type of node filter to use for embedding generation
+ * <p>Supports the following fields:
+ *
+ * <ol>
+ *   <li>{@code embedding_label}: The label of the embedding, used to identify the embedding
+ *   <li>{@code model_name}: The name of the model to use for embedding generation
+ *   <li>{@code model_endpoint}: The endpoint of the model to use for embedding generation
+ *   <li>{@code task_type}: The task type for embedding generation
+ *   <li>{@code node_types}: Map of node_type to list of properties to include for the node; may be
+ *       empty when {@code excluded_node_types} is configured so all non-excluded types are embedded
+ *       with default field {@code name}
+ *   <li>{@code node_filter_type}: The type of node filter to use for embedding generation
+ *   <li>{@code excluded_node_types}: Optional list of node types to exclude when {@code node_types}
+ *       is empty (e.g., for DCP)
+ * </ol>
  */
 public record EmbeddingSpec(
     String embeddingLabel,
@@ -35,7 +43,8 @@ public record EmbeddingSpec(
     String modelEndpoint,
     String taskType,
     Map<String, List<String>> nodeTypes,
-    NodeFilterType nodeFilterType)
+    NodeFilterType nodeFilterType,
+    List<String> excludedNodeTypes)
     implements Serializable {
 
   /** Supported node filtering strategies from aggregation-helper. */
@@ -57,8 +66,8 @@ public record EmbeddingSpec(
     if (taskType == null || taskType.trim().isEmpty()) {
       throw new IllegalArgumentException("taskType must not be null or empty");
     }
-    if (nodeTypes == null || nodeTypes.isEmpty()) {
-      throw new IllegalArgumentException("nodeTypes must not be null or empty");
+    if (nodeTypes == null) {
+      nodeTypes = Map.of();
     }
     nodeTypes.forEach(
         (key, value) -> {
@@ -66,6 +75,16 @@ public record EmbeddingSpec(
             throw new IllegalArgumentException("nodeTypes key must not be null or empty");
           }
         });
+    if (excludedNodeTypes != null) {
+      for (String excluded : excludedNodeTypes) {
+        if (excluded == null || excluded.trim().isEmpty()) {
+          throw new IllegalArgumentException("excludedNodeTypes must not contain null or empty");
+        }
+      }
+      excludedNodeTypes = List.copyOf(excludedNodeTypes);
+    } else {
+      excludedNodeTypes = List.of();
+    }
     if (nodeFilterType == null) {
       throw new IllegalArgumentException("nodeFilterType must not be null or unknown");
     }
