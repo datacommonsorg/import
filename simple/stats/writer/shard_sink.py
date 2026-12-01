@@ -46,7 +46,7 @@ class ShardSink:
   The background thread pool is started on first write so forked worker
   processes each start their own.
 
-  In a dry run, shards are dropped instead of written: the ingestion workflow
+  In a dry run, shards aren't written: the ingestion workflow
   stops after preprocessing, so nothing reads them.
   """
 
