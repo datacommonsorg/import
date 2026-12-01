@@ -192,7 +192,8 @@ def expected_error(dataset: str):
 @pytest.mark.parametrize("mode", run.ALL_MODES)
 @pytest.mark.parametrize("dataset", DATASETS)
 def test_dry_run_writes_no_jsonld(dataset: str, mode: str):
-  """A dry run writes no JSON-LD, and otherwise the same output as expected.json.
+  """
+  A dry run writes no JSON-LD, and otherwise the same output as expected.json.
 
   The handshake keeps its importList, which the workflow returns, and the
   report its counts; only the report's run mode differs.
