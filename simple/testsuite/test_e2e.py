@@ -103,11 +103,14 @@ def _spec(dataset: str) -> dict:
 
 
 @functools.lru_cache(maxsize=None)
-def _output(dataset: str, mode: str) -> dict:
+def _output(dataset: str, mode: str, ingestion_mode: str | None = None) -> dict:
+  """The dataset's output; `ingestion_mode`, if any, sets INGESTION_MODE."""
   spec = _spec(dataset)
+  env = {"INGESTION_MODE": ingestion_mode} if ingestion_mode else None
   result = run.run_preprocessor(os.path.join(E2E_DIR, dataset, "input"),
                                 mode,
-                                runner_kwargs=spec.get("runner_kwargs"))
+                                runner_kwargs=spec.get("runner_kwargs"),
+                                env=env)
   return result.output
 
 
@@ -184,3 +187,28 @@ def expected_error(dataset: str):
     return None
   with open(path, encoding="utf-8") as f:
     return json.load(f).get("error")
+
+
+@pytest.mark.parametrize("mode", run.ALL_MODES)
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_dry_run_writes_no_jsonld(dataset: str, mode: str):
+  """A dry run writes no JSON-LD, and otherwise the same output as expected.json.
+
+  The handshake keeps its importList, which the workflow returns, and the
+  report its counts; only the report's run mode differs.
+  """
+  expected = _read_expected(dataset)
+  expected["ingestion_report"]["run"]["mode"] = "DRY_RUN"
+  output = _output(dataset, mode, "DRY_RUN")
+  assert output["records"] == []
+  for aspect in ("handshake", "ingestion_report", "error"):
+    assert output[aspect] == expected[aspect], aspect
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_ingest_mode_matches_expected(dataset: str):
+  """INGESTION_MODE=INGEST writes the same output as when it is unset."""
+  expected = _read_expected(dataset)
+  output = _output(dataset, run.DEFAULT_MODE, "INGEST")
+  for aspect in ASPECTS:
+    assert _actual(output, aspect) == expected[aspect], aspect
