@@ -45,10 +45,15 @@ class ShardSink:
   Not thread-safe: the coordinator and each worker process have their own.
   The background thread pool is started on first write so forked worker
   processes each start their own.
+
+  In a dry run, shards aren't written: the ingestion workflow
+  stops after preprocessing, so nothing reads them.
   """
 
-  def __init__(self, jsonld_dir: Dir) -> None:
+  def __init__(self, jsonld_dir: Dir, dry_run: bool = False) -> None:
+    """Writes shards under `jsonld_dir`, or drops them if `dry_run`."""
     self.jsonld_dir = jsonld_dir
+    self._dry_run = dry_run
     jsonld_path = jsonld_dir.full_path()
     self._gcs_jsonld_path = jsonld_path if is_gcs_path(jsonld_path) else None
     self._executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -60,8 +65,10 @@ class ShardSink:
     """Writes shard `text` to jsonld_dir/folder/name in the background.
 
     At most `_MAX_PENDING_SHARDS` are in flight: a write error is raised here
-    or by `finish`.
+    or by `finish`. Does nothing in a dry run.
     """
+    if self._dry_run:
+      return
     if self._executor is None:
       self._executor = concurrent.futures.ThreadPoolExecutor(
           max_workers=_UPLOAD_CONCURRENCY)

@@ -202,6 +202,7 @@ def run_multiprocess_imports(
     import_names: list[str],
     config_model: ImportConfig,
     jsonld_dir_name: str,
+    dry_run: bool,
     merge_file: Callable[[File, list[ImportProcResult]], None],
     discard_part_outputs: Callable[[File, list[ImportProcResult]], None],
 ) -> tuple[CrossFileCollisions | None, list[FileFailure]]:
@@ -231,6 +232,7 @@ def run_multiprocess_imports(
         import_names=import_names,
         config=config_model,
         jsonld_dir_name=jsonld_dir_name,
+        dry_run=dry_run,
         obs_ids_dir=obs_ids_dir,
     )
     # (input file path, ids path) of every task with observations, in file
