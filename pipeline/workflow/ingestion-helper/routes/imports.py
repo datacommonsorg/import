@@ -36,6 +36,7 @@ class IngestRequest(BaseModel):
     importList: Optional[List[ImportItem]] = Field(default_factory=list)
     forceIngestion: Optional[bool] = False
     dryRun: Optional[bool] = False
+    skipDelete: Optional[bool] = False
 
 
 class IngestResponse(BaseResponse):
@@ -134,6 +135,8 @@ def ingest_imports(
     execution_payload = {
         "importList": [item.model_dump() for item in import_items]
     }
+    if req.skipDelete:
+        execution_payload["skipDelete"] = True
     execution = executions_v1.Execution(
         argument=json.dumps(execution_payload)
     )

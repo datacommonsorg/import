@@ -19,6 +19,7 @@ main:
           - helper_url: '${"https://" + helper_service + "-" + sys.get_env("PROJECT_NUMBER") + "." + location + ".run.app"}'
           - workflow_id: '${sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")}'
           - import_info_list: ${default(map.get(args, "importList"), [])}
+          - skip_delete: ${text.to_lower(string(default(map.get(args, "skipDelete"), false))) == "true"}
           - pipeline_failed: false
           - failure_details: ""
 
@@ -90,6 +91,7 @@ main:
                   helper_url: ${helper_url}
                   workflow_id: ${workflow_id}
                   aggregation_job_name: ${aggregation_job_name}
+                  skip_delete: ${skip_delete}
                 result: ingestion_res
             # SUCCESS state update on normal deployment completion
             - update_final_success_state:
@@ -189,7 +191,7 @@ update_state_subworkflow:
 
 # Sub-workflow that executes Dataflow ingestion and Aggregation for a target Spanner database.
 ingestion_subworkflow:
-  params: [import_list, project_id, job_name, template_gcs_path, location, spanner_project_id, spanner_instance_id, spanner_database_id, wait_period, helper_url, workflow_id, aggregation_job_name]
+  params: [import_list, project_id, job_name, template_gcs_path, location, spanner_project_id, spanner_instance_id, spanner_database_id, wait_period, helper_url, workflow_id, aggregation_job_name, {skip_delete: false}]
   steps:
     - run_ingestion_job:
         call: run_dataflow_job
@@ -206,6 +208,7 @@ ingestion_subworkflow:
           helper_url: ${helper_url}
           workflow_id: ${workflow_id}
           rollback_timestamp: null
+          skip_delete: ${skip_delete}
         result: dataflow_job_id
     - run_aggregation_step:
         call: run_aggregation_job
@@ -258,7 +261,7 @@ run_aggregation_job:
 
 # This sub-workflow launches a Dataflow job and waits for it to complete.
 run_dataflow_job:
-  params: [import_list, project_id, job_name, template_gcs_path, location, spanner_project_id, spanner_instance_id, spanner_database_id, wait_period, helper_url, workflow_id, {rollback_timestamp: null}]
+  params: [import_list, project_id, job_name, template_gcs_path, location, spanner_project_id, spanner_instance_id, spanner_database_id, wait_period, helper_url, workflow_id, {rollback_timestamp: null}, {skip_delete: false}]
   steps:
     - init:
         assign:
@@ -276,6 +279,11 @@ run_dataflow_job:
           - condition: ${rollback_timestamp != null and rollback_timestamp != ""}
             assign:
               - jobParameters["rollbackTimestamp"]: '${rollback_timestamp}'
+    - check_skip_delete:
+        switch:
+          - condition: ${default(skip_delete, false)}
+            assign:
+              - jobParameters["skipDelete"]: "true"
     - launch_job:
         call: googleapis.dataflow.v1b3.projects.locations.flexTemplates.launch
         args:
