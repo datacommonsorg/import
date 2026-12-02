@@ -106,7 +106,7 @@ def _spec(dataset: str) -> dict:
 def _output(dataset: str, mode: str, ingestion_mode: str | None = None) -> dict:
   """The dataset's output; `ingestion_mode`, if any, sets INGESTION_MODE."""
   spec = _spec(dataset)
-  env = {"INGESTION_MODE": ingestion_mode} if ingestion_mode else None
+  env = {"INGESTION_MODE": ingestion_mode} if ingestion_mode else {}
   result = run.run_preprocessor(os.path.join(E2E_DIR, dataset, "input"),
                                 mode,
                                 runner_kwargs=spec.get("runner_kwargs"),

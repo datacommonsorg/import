@@ -102,7 +102,7 @@ class RunResult:
 def run_preprocessor(input_dir: str,
                      mode: Mode | str = DEFAULT_MODE,
                      runner_kwargs: dict | None = None,
-                     env: dict[str, str] | None = None) -> RunResult:
+                     env: dict[str, str] = {}) -> RunResult:
   """
   Runs Runner on a copy of input_dir and returns its canonical output.
 
@@ -115,8 +115,7 @@ def run_preprocessor(input_dir: str,
     mode = MODES[mode]
   work = tempfile.mkdtemp(prefix=f"testsuite-{mode.name}-")
   try:
-    return RunResult(
-        output=_run_in(work, input_dir, mode, runner_kwargs, env or {}))
+    return RunResult(output=_run_in(work, input_dir, mode, runner_kwargs, env))
   finally:
     if not os.environ.get(_KEEP_WORK_DIRS_ENV):
       shutil.rmtree(work, ignore_errors=True)
