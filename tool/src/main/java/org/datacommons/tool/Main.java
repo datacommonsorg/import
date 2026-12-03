@@ -129,10 +129,8 @@ public class Main {
       defaultValue = "0",
       scope = CommandLine.ScopeType.INHERIT,
       description =
-          "Specifies the number of concurrent threads used for processing CSVs. "
-              + "You need multiple CSVs to take advantage of concurrent processing. "
-              + "Defaults to 0, which uses one thread per CSV file, up to the number of "
-              + "available processors (at most 16).")
+          "Specifies the number of concurrent threads used for processing. "
+              + "Defaults to 0, which uses min(16, available processors).")
   public int numThreads;
 
   @CommandLine.Option(

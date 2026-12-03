@@ -125,6 +125,7 @@ public class GenMcfTest {
       }
 
       argsList.add("--resolution=FULL");
+      argsList.add("--num-threads=1");
       argsList.add("--output-dir=" + Paths.get(testFolder.getRoot().getPath(), testName));
       String[] args = argsList.toArray(new String[argsList.size()]);
       cmd.execute(args);

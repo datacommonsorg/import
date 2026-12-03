@@ -81,7 +81,7 @@ public class StatVarState {
       return null;
     }
 
-    if (svDcid == null || svDcid == "") {
+    if (svDcid == null || svDcid.isEmpty()) {
       return null;
     }
 
@@ -127,7 +127,7 @@ public class StatVarState {
       }
 
       String statType = McfUtil.getPropVal(node.getValue(), Vocabulary.STAT_TYPE);
-      if (!statType.equals("")) {
+      if (!statType.isEmpty()) {
         addStatType(dcid, statType);
       }
     }
@@ -147,42 +147,34 @@ public class StatVarState {
       return false;
     }
 
-    var existingGeneratedDcid = curatedToGenerated.getOrDefault(curatedDcid, null);
-    if (existingGeneratedDcid != null) {
-      if (!existingGeneratedDcid.equals(generated.dcid)) {
-        logCtx.addEntry(
-            Debug.Log.Level.LEVEL_ERROR,
-            "Sanity_SameDcidForDifferentStatVars",
-            "Found same curated ID for different StatVars :: curatedDcid: '"
-                + curatedDcid
-                + "', node: '"
-                + id
-                + "'",
-            node.getLocationsList());
-        return false;
-      }
-    } else {
-      curatedToGenerated.put(curatedDcid, generated.dcid);
+    var existingGeneratedDcid = curatedToGenerated.putIfAbsent(curatedDcid, generated.dcid);
+    if (existingGeneratedDcid != null && !existingGeneratedDcid.equals(generated.dcid)) {
+      logCtx.addEntry(
+          Debug.Log.Level.LEVEL_ERROR,
+          "Sanity_SameDcidForDifferentStatVars",
+          "Found same curated ID for different StatVars :: curatedDcid: '"
+              + curatedDcid
+              + "', node: '"
+              + id
+              + "'",
+          node.getLocationsList());
+      return false;
     }
 
-    var existingCuratedDcid = generatedToCurated.getOrDefault(generated.dcid, null);
-    if (existingCuratedDcid != null) {
-      if (!existingCuratedDcid.equals(curatedDcid)) {
-        logCtx.addEntry(
-            Debug.Log.Level.LEVEL_ERROR,
-            "Sanity_DifferentDcidsForSameStatVar",
-            "Found different curated IDs for same StatVar :: dcid1: '"
-                + existingCuratedDcid
-                + "', dcid2: '"
-                + curatedDcid
-                + "', node: '"
-                + id
-                + "'",
-            node.getLocationsList());
-        return false;
-      }
-    } else {
-      generatedToCurated.put(generated.dcid, curatedDcid);
+    var existingCuratedDcid = generatedToCurated.putIfAbsent(generated.dcid, curatedDcid);
+    if (existingCuratedDcid != null && !existingCuratedDcid.equals(curatedDcid)) {
+      logCtx.addEntry(
+          Debug.Log.Level.LEVEL_ERROR,
+          "Sanity_DifferentDcidsForSameStatVar",
+          "Found different curated IDs for same StatVar :: dcid1: '"
+              + existingCuratedDcid
+              + "', dcid2: '"
+              + curatedDcid
+              + "', node: '"
+              + id
+              + "'",
+          node.getLocationsList());
+      return false;
     }
     return true;
   }

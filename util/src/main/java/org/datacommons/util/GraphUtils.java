@@ -92,9 +92,11 @@ public class GraphUtils {
    * @return True if they are equivalent, false otherwise.
    */
   public static boolean useDcidForLocalNodeIdInOptimizedMcf(String dcid, String localNodeId) {
-    return LOCAL_NODE_ID_COMPILED_PATTERN.matcher(localNodeId).matches()
-        || localNodeId.equals(dcid)
-        || localNodeId.equals(DCID_PREFIX + dcid);
+    return localNodeId.equals(dcid)
+        || (localNodeId.startsWith(DCID_PREFIX)
+            && localNodeId.length() == DCID_PREFIX.length() + dcid.length()
+            && localNodeId.regionMatches(DCID_PREFIX.length(), dcid, 0, dcid.length()))
+        || LOCAL_NODE_ID_COMPILED_PATTERN.matcher(localNodeId).matches();
   }
 
   /**
@@ -132,6 +134,10 @@ public class GraphUtils {
    */
   public static String getPropVal(McfGraph.PropertyValues node, String prop) {
     String target = McfUtil.stripNamespace(prop);
+    McfGraph.Values direct = node.getPvsOrDefault(target, null);
+    if (direct != null && direct.getTypedValuesCount() > 0) {
+      return McfUtil.stripNamespace(direct.getTypedValues(0).getValue());
+    }
     for (Map.Entry<String, McfGraph.Values> entry : node.getPvsMap().entrySet()) {
       if (McfUtil.stripNamespace(entry.getKey()).equals(target)) {
         McfGraph.Values v = entry.getValue();
@@ -153,6 +159,14 @@ public class GraphUtils {
    */
   public static String getPropertyValue(Map<String, McfGraph.Values> pvs, String key) {
     String target = McfUtil.stripNamespace(key);
+    McfGraph.Values direct = pvs.get(target);
+    if (direct != null) {
+      String value = direct.getTypedValuesCount() > 0 ? direct.getTypedValues(0).getValue() : "";
+      if (value.contains(",")) {
+        value = "\"" + value + "\"";
+      }
+      return value;
+    }
     for (Map.Entry<String, McfGraph.Values> entry : pvs.entrySet()) {
       if (McfUtil.stripNamespace(entry.getKey()).equals(target)) {
         String value =
@@ -160,7 +174,7 @@ public class GraphUtils {
                 ? entry.getValue().getTypedValues(0).getValue()
                 : "";
         if (value.contains(",")) {
-          value = String.format("\"%s\"", value);
+          value = "\"" + value + "\"";
         }
         return value;
       }

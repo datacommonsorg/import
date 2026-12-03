@@ -31,18 +31,15 @@ class Args {
   public boolean checkMeasurementResult = false;
   public boolean includeRuntimeMetadata = true;
 
-  // Upper bound on the default number of threads (when -n is not set).
-  static final int MAX_DEFAULT_NUM_THREADS = 16;
+  static final int DEFAULT_MAX_AUTO_THREADS = 16;
 
-  // Returns the number of threads to use for processing CSVs. A positive requested value is used
-  // as is. Otherwise, uses one thread per CSV file, up to the number of available processors and
-  // MAX_DEFAULT_NUM_THREADS.
+  // Returns the number of worker threads to use. A positive requested value is honored as is
+  // without capping. Otherwise defaults to min(16, availableProcessors) (at least 1).
   static int resolveNumThreads(int requested, int numCsvFiles, int availableProcessors) {
     if (requested > 0) {
       return requested;
     }
-    int numThreads = Math.min(numCsvFiles, Math.min(availableProcessors, MAX_DEFAULT_NUM_THREADS));
-    return Math.max(1, numThreads);
+    return Math.max(1, Math.min(DEFAULT_MAX_AUTO_THREADS, availableProcessors));
   }
 
   public String toString() {

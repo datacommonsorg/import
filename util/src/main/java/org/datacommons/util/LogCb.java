@@ -1,9 +1,5 @@
 package org.datacommons.util;
 
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
 import org.datacommons.proto.Debug;
 import org.datacommons.proto.Mcf;
 
@@ -18,24 +14,34 @@ public class LogCb {
   public static final String PRED_KEY = "predicate";
   public static final String OBJ_KEY = "object";
   public static final String NODE_KEY = "node";
-  // This specifies the order in which the keys should be displayed.
-  private static final List<String> messageDetailsKeys =
-      Arrays.asList(
-          VALUE_KEY,
-          PREF_KEY,
-          VREF_KEY,
-          COLUMN_KEY,
-          PROP_KEY,
-          SUB_KEY,
-          PRED_KEY,
-          OBJ_KEY,
-          NODE_KEY);
+
+  private static final int BIT_VALUE = 1 << 0;
+  private static final int BIT_PREF = 1 << 1;
+  private static final int BIT_VREF = 1 << 2;
+  private static final int BIT_COLUMN = 1 << 3;
+  private static final int BIT_PROP = 1 << 4;
+  private static final int BIT_SUB = 1 << 5;
+  private static final int BIT_PRED = 1 << 6;
+  private static final int BIT_OBJ = 1 << 7;
+  private static final int BIT_NODE = 1 << 8;
+  private static final int BIT_OTHER = 1 << 9;
+
   private final LogWrapper logCtx;
   private final Debug.Log.Level logLevel;
   private Mcf.McfGraph.PropertyValues node; // Optional
   private long lineNum;
   private String fileName;
-  private Map<String, String> messageDetails = new HashMap<>();
+  // Inline detail fields in display order to avoid allocating a HashMap per LogCb.
+  private int presentMask = 0;
+  private String valueDetail;
+  private String prefDetail;
+  private String vrefDetail;
+  private String columnDetail;
+  private String propDetail;
+  private String subDetail;
+  private String predDetail;
+  private String objDetail;
+  private String nodeDetail;
   private String counter_prefix = "";
   private String counter_suffix = "";
 
@@ -53,7 +59,51 @@ public class LogCb {
   }
 
   public org.datacommons.util.LogCb setDetail(String key, String val) {
-    messageDetails.put(key, val);
+    if (key == null) {
+      presentMask |= BIT_OTHER;
+      return this;
+    }
+    switch (key) {
+      case VALUE_KEY:
+        valueDetail = val;
+        presentMask |= BIT_VALUE;
+        break;
+      case PREF_KEY:
+        prefDetail = val;
+        presentMask |= BIT_PREF;
+        break;
+      case VREF_KEY:
+        vrefDetail = val;
+        presentMask |= BIT_VREF;
+        break;
+      case COLUMN_KEY:
+        columnDetail = val;
+        presentMask |= BIT_COLUMN;
+        break;
+      case PROP_KEY:
+        propDetail = val;
+        presentMask |= BIT_PROP;
+        break;
+      case SUB_KEY:
+        subDetail = val;
+        presentMask |= BIT_SUB;
+        break;
+      case PRED_KEY:
+        predDetail = val;
+        presentMask |= BIT_PRED;
+        break;
+      case OBJ_KEY:
+        objDetail = val;
+        presentMask |= BIT_OBJ;
+        break;
+      case NODE_KEY:
+        nodeDetail = val;
+        presentMask |= BIT_NODE;
+        break;
+      default:
+        presentMask |= BIT_OTHER;
+        break;
+    }
     return this;
   }
 
@@ -83,20 +133,47 @@ public class LogCb {
   }
 
   private String getFinalMessage(String problemMessage) {
-    if (messageDetails.isEmpty()) return problemMessage;
+    if (presentMask == 0) return problemMessage;
 
-    StringBuilder message = new StringBuilder();
+    StringBuilder message = new StringBuilder(problemMessage.length() + 64);
     message.append(problemMessage).append(" :: ");
     boolean isFirstDetail = true;
-    for (String detailKey : messageDetailsKeys) {
-      if (messageDetails.containsKey(detailKey)) {
-        if (!isFirstDetail) {
-          message.append(", ");
-        }
-        message.append(detailKey).append(": '").append(messageDetails.get(detailKey)).append("'");
-        isFirstDetail = false;
-      }
+    if ((presentMask & BIT_VALUE) != 0) {
+      isFirstDetail = appendDetail(message, VALUE_KEY, valueDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_PREF) != 0) {
+      isFirstDetail = appendDetail(message, PREF_KEY, prefDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_VREF) != 0) {
+      isFirstDetail = appendDetail(message, VREF_KEY, vrefDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_COLUMN) != 0) {
+      isFirstDetail = appendDetail(message, COLUMN_KEY, columnDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_PROP) != 0) {
+      isFirstDetail = appendDetail(message, PROP_KEY, propDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_SUB) != 0) {
+      isFirstDetail = appendDetail(message, SUB_KEY, subDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_PRED) != 0) {
+      isFirstDetail = appendDetail(message, PRED_KEY, predDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_OBJ) != 0) {
+      isFirstDetail = appendDetail(message, OBJ_KEY, objDetail, isFirstDetail);
+    }
+    if ((presentMask & BIT_NODE) != 0) {
+      appendDetail(message, NODE_KEY, nodeDetail, isFirstDetail);
     }
     return message.toString();
+  }
+
+  private static boolean appendDetail(
+      StringBuilder message, String key, String value, boolean isFirstDetail) {
+    if (!isFirstDetail) {
+      message.append(", ");
+    }
+    message.append(key).append(": '").append(value).append("'");
+    return false;
   }
 }

@@ -14,8 +14,6 @@
 
 package org.datacommons.util;
 
-import static org.datacommons.util.McfUtil.getPropVals;
-
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,6 +35,61 @@ public class McfMutator {
   private boolean generateFallbacks;
 
   /**
+   * Returns true if any node in the graph requires mutation or error logging by {@link McfMutator}
+   * (i.e., missing typeOf, StatisticalVariable, legacy Observation, or any COMPLEX_VALUE).
+   */
+  public static boolean needsMutation(Mcf.McfGraphOrBuilder graph) {
+    for (Mcf.McfGraph.PropertyValues node : graph.getNodesMap().values()) {
+      if (nodeNeedsMutation(node)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean nodeNeedsMutation(Mcf.McfGraph.PropertyValues node) {
+    Mcf.McfGraph.Values typeVals = node.getPvsOrDefault(Vocabulary.TYPE_OF, null);
+    if (typeVals == null || typeVals.getTypedValuesCount() == 0) {
+      return true;
+    }
+    for (int i = 0, n = typeVals.getTypedValuesCount(); i < n; i++) {
+      String type = McfUtil.stripNamespace(typeVals.getTypedValues(i).getValue());
+      if (Vocabulary.isLegacyObservation(type) || Vocabulary.STAT_VAR_TYPE.equals(type)) {
+        return true;
+      }
+    }
+    for (Mcf.McfGraph.Values vals : node.getPvsMap().values()) {
+      for (int i = 0, n = vals.getTypedValuesCount(); i < n; i++) {
+        if (vals.getTypedValues(i).getType() == Mcf.ValueType.COMPLEX_VALUE) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Mutates the MCF graph if any node requires mutation, returning the exact input instance by
+   * reference (zero rebuild/allocation) when no mutation or logging is needed.
+   */
+  public static Mcf.McfGraph mutate(
+      Mcf.McfGraph graph, LogWrapper logCtx, boolean isBaseDc, boolean generateFallbacks) {
+    if (!needsMutation(graph)) {
+      return graph;
+    }
+    return mutate(graph.toBuilder(), logCtx, isBaseDc, generateFallbacks);
+  }
+
+  /**
+   * Alias for {@link #mutate(Mcf.McfGraph, LogWrapper, boolean, boolean)} returning the exact input
+   * instance by reference ({@code out == graph}) when no mutation was needed.
+   */
+  public static Mcf.McfGraph mutateIfNeeded(
+      Mcf.McfGraph graph, LogWrapper logCtx, boolean isBaseDc, boolean generateFallbacks) {
+    return mutate(graph, logCtx, isBaseDc, generateFallbacks);
+  }
+
+  /**
    * Mutates the MCF graph.
    *
    * @param graph The MCF graph builder to mutate.
@@ -48,36 +101,47 @@ public class McfMutator {
    */
   public static Mcf.McfGraph mutate(
       Mcf.McfGraph.Builder graph, LogWrapper logCtx, boolean isBaseDc, boolean generateFallbacks) {
+    if (!needsMutation(graph)) {
+      return graph.build();
+    }
     McfMutator m = new McfMutator();
     m.graph = graph;
     m.logCtx = logCtx;
     m.isBaseDc = isBaseDc;
     m.generateFallbacks = generateFallbacks;
-    // Make a list of node names because we don't want to be iterating over the map
-    // while mutating
+    // Make a list of node names because we don't want to be iterating over the map while mutating
     // it.
-    List<String> nodeIdList = new ArrayList<>();
-    graph.getNodesMap().forEach((k, v) -> nodeIdList.add(k));
+    List<String> nodeIdList = new ArrayList<>(graph.getNodesCount());
+    for (Map.Entry<String, Mcf.McfGraph.PropertyValues> entry : graph.getNodesMap().entrySet()) {
+      if (nodeNeedsMutation(entry.getValue())) {
+        nodeIdList.add(entry.getKey());
+      }
+    }
     for (String nodeId : nodeIdList) {
-      m.graph.putNodes(nodeId, m.mutateNode(nodeId, m.graph.getNodesOrThrow(nodeId).toBuilder()));
+      Mcf.McfGraph.PropertyValues origNode = m.graph.getNodesOrThrow(nodeId);
+      Mcf.McfGraph.PropertyValues mutated = m.mutateNode(nodeId, origNode);
+      if (mutated != origNode) {
+        m.graph.putNodes(nodeId, mutated);
+      }
     }
     return m.graph.build();
   }
 
   private Mcf.McfGraph.PropertyValues mutateNode(
-      String nodeId, Mcf.McfGraph.PropertyValues.Builder node) {
-    List<String> types = getPropVals(node.build(), Vocabulary.TYPE_OF);
-    if (types == null || types.isEmpty()) {
+      String nodeId, Mcf.McfGraph.PropertyValues origNode) {
+    Mcf.McfGraph.Values typeVals = origNode.getPvsOrDefault(Vocabulary.TYPE_OF, null);
+    if (typeVals == null || typeVals.getTypedValuesCount() == 0) {
       logCtx.addEntry(
           Debug.Log.Level.LEVEL_ERROR,
           "Mutator_MissingTypeOf",
           "Missing typeOf value for node :: node: '" + nodeId + "'",
-          node.getLocationsList());
-      return node.build();
+          origNode.getLocationsList());
+      return origNode;
     }
     boolean isLegacyObs = false;
     boolean isStatVar = false;
-    for (String type : types) {
+    for (int i = 0, n = typeVals.getTypedValuesCount(); i < n; i++) {
+      String type = McfUtil.stripNamespace(typeVals.getTypedValues(i).getValue());
       if (Vocabulary.isLegacyObservation(type)) {
         isLegacyObs = true;
       }
@@ -85,12 +149,33 @@ public class McfMutator {
         isStatVar = true;
       }
     }
-    for (Map.Entry<String, Mcf.McfGraph.Values> pv : node.getPvsMap().entrySet()) {
+
+    Mcf.McfGraph.PropertyValues.Builder node = null;
+    for (Map.Entry<String, Mcf.McfGraph.Values> pv : origNode.getPvsMap().entrySet()) {
       String prop = pv.getKey();
+      Mcf.McfGraph.Values origVals = pv.getValue();
+      int tvCount = origVals.getTypedValuesCount();
+      boolean checkLegacyVal = isLegacyObs && Vocabulary.isStatValueProperty(prop);
+
+      boolean pvNeedsWork = checkLegacyVal;
+      if (!pvNeedsWork) {
+        for (int i = 0; i < tvCount; i++) {
+          if (origVals.getTypedValues(i).getType() == Mcf.ValueType.COMPLEX_VALUE) {
+            pvNeedsWork = true;
+            break;
+          }
+        }
+      }
+      if (!pvNeedsWork) {
+        continue;
+      }
+
       Mcf.McfGraph.Values.Builder vb = Mcf.McfGraph.Values.newBuilder();
-      for (Mcf.McfGraph.TypedValue tv : pv.getValue().getTypedValuesList()) {
-        Mcf.McfGraph.TypedValue.Builder tvb = tv.toBuilder();
-        if (isLegacyObs && Vocabulary.isStatValueProperty(prop)) {
+      boolean pvChanged = false;
+      for (int i = 0; i < tvCount; i++) {
+        Mcf.McfGraph.TypedValue tv = origVals.getTypedValues(i);
+        Mcf.McfGraph.TypedValue.Builder tvb = null;
+        if (checkLegacyVal) {
           if (tv.getType() != Mcf.ValueType.NUMBER && tv.getType() != Mcf.ValueType.TEXT) {
             logCtx.addEntry(
                 Debug.Log.Level.LEVEL_ERROR,
@@ -102,10 +187,14 @@ public class McfMutator {
                     + "', node: '"
                     + nodeId
                     + "'",
-                node.getLocationsList());
-            return node.build();
+                origNode.getLocationsList());
+            return node != null ? node.build() : origNode;
           }
-          tvb.setValue(prepForDoubleConversion(tv.getValue()));
+          String prepped = prepForDoubleConversion(tv.getValue());
+          if (!prepped.equals(tv.getValue())) {
+            tvb = tv.toBuilder().setValue(prepped);
+            pvChanged = true;
+          }
         }
 
         if (tv.getType() == Mcf.ValueType.COMPLEX_VALUE) {
@@ -113,19 +202,36 @@ public class McfMutator {
               Mcf.McfGraph.PropertyValues.newBuilder();
           ComplexValueParser cvParser =
               new ComplexValueParser(
-                  nodeId, node.build(), prop, tv.getValue(), complexNode, logCtx);
+                  nodeId,
+                  node != null ? node.build() : origNode,
+                  prop,
+                  tv.getValue(),
+                  complexNode,
+                  logCtx);
           if (cvParser.parse()) {
+            if (tvb == null) {
+              tvb = tv.toBuilder();
+            }
             tvb.setValue(cvParser.getDcid());
             tvb.setType(Mcf.ValueType.RESOLVED_REF);
             graph.putNodes(cvParser.getDcid(), complexNode.build());
+            pvChanged = true;
           }
         }
-        vb.addTypedValues(tvb.build());
+        vb.addTypedValues(tvb != null ? tvb.build() : tv);
       }
-      node.putPvs(prop, vb.build());
+      if (pvChanged) {
+        if (node == null) {
+          node = origNode.toBuilder();
+        }
+        node.putPvs(prop, vb.build());
+      }
     }
 
     if (isStatVar) {
+      if (node == null) {
+        node = origNode.toBuilder();
+      }
       Map<String, Mcf.McfGraph.Values> constraintPvs = new TreeMap<>();
       List<String> declaredConstraintProps = getDeclaredConstraintProps(node);
       boolean hasDeclaredConstraintProps = !declaredConstraintProps.isEmpty();
@@ -213,7 +319,7 @@ public class McfMutator {
       }
     }
 
-    return node.build();
+    return node != null ? node.build() : origNode;
   }
 
   // Returns the namespace-stripped, de-duplicated properties listed in the node's
@@ -235,7 +341,7 @@ public class McfMutator {
 
   private static Mcf.McfGraph.Values getPv(
       Mcf.McfGraph.PropertyValuesOrBuilder node, String targetProp) {
-    Mcf.McfGraph.Values vals = node.getPvsMap().get(targetProp);
+    Mcf.McfGraph.Values vals = node.getPvsOrDefault(targetProp, null);
     if (vals != null) {
       return vals;
     }

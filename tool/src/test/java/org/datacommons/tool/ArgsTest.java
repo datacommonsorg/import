@@ -28,33 +28,27 @@ public class ArgsTest {
 
   @Test
   public void resolveNumThreads_explicitValueIsNotCapped() {
-    assertEquals(32, Args.resolveNumThreads(32, 42, 64));
+    assertEquals(32, Args.resolveNumThreads(32, 1, 8));
+    assertEquals(128, Args.resolveNumThreads(128, 42, 64));
   }
 
   @Test
-  public void resolveNumThreads_defaultUsesOneThreadPerCsv() {
-    assertEquals(12, Args.resolveNumThreads(0, 12, 32));
-  }
-
-  @Test
-  public void resolveNumThreads_defaultIsCappedByAvailableProcessors() {
+  public void resolveNumThreads_defaultUsesAvailableProcessorsCappedAtSixteen() {
+    assertEquals(16, Args.resolveNumThreads(0, 1, 32));
     assertEquals(8, Args.resolveNumThreads(0, 42, 8));
-  }
-
-  @Test
-  public void resolveNumThreads_defaultIsCappedByMaxDefaultNumThreads() {
-    assertEquals(16, Args.resolveNumThreads(0, 42, 64));
-    assertEquals(16, Args.resolveNumThreads(0, 16, 32));
+    assertEquals(16, Args.resolveNumThreads(0, 0, 64));
+    assertEquals(16, Args.resolveNumThreads(0, 1, 16));
   }
 
   @Test
   public void resolveNumThreads_defaultIsAtLeastOne() {
-    assertEquals(1, Args.resolveNumThreads(0, 0, 32));
-    assertEquals(1, Args.resolveNumThreads(0, 1, 32));
+    assertEquals(1, Args.resolveNumThreads(0, 0, 0));
+    assertEquals(1, Args.resolveNumThreads(0, 1, -4));
   }
 
   @Test
   public void resolveNumThreads_negativeValueIsTreatedAsDefault() {
-    assertEquals(8, Args.resolveNumThreads(-1, 42, 8));
+    assertEquals(8, Args.resolveNumThreads(-1, 1, 8));
+    assertEquals(16, Args.resolveNumThreads(-5, 42, 32));
   }
 }

@@ -15,29 +15,23 @@
 package org.datacommons.tool;
 
 import freemarker.template.TemplateException;
-import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.http.HttpClient;
-import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import org.apache.commons.io.FilenameUtils;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.datacommons.proto.Debug;
 import org.datacommons.proto.Mcf;
-import org.datacommons.proto.Mcf.McfOptimizedGraph;
-import org.datacommons.proto.Mcf.McfStatVarObsSeries;
 import org.datacommons.util.*;
 import org.datacommons.util.JsonLdFileGroup;
 import org.datacommons.util.McfFileGroup;
@@ -49,106 +43,161 @@ public class Processor {
   private ExistenceChecker existenceChecker;
   private ExternalIdResolver idResolver;
   private StatChecker statChecker;
+  private final StatsBridge statsBridge;
   private StatVarState statVarState;
   private final List<Mcf.McfGraph> nodesForVariousChecks = new ArrayList<>();
   private final ExecutorService execService;
   private final LogWrapper logCtx;
   private HttpClient httpClient;
-  private int numMcfNodeSuccesses = 0;
+  private long numMcfNodeSuccesses = 0;
+  private final ParallelTableProcessor tableProcessor;
+  private final ParallelMcfProcessor mcfProcessor;
 
   public static Integer process(Args args) throws IOException, TemplateException {
-    Integer retVal = 0;
-    long startTimeMillis = System.currentTimeMillis();
-    Processor processor = new Processor(args);
-    try {
-      // Load all the instance MCFs into memory, so we can do existence checks, resolution, etc.
-      if (args.doExistenceChecks) {
-        logger.info("Loading Instance MCF files into memory");
-      } else {
-        logger.info("Loading and Checking Instance MCF files (without Existence checks)");
-      }
-      processor.processNodes(Mcf.McfType.INSTANCE_MCF);
-
-      // Perform existence checks.
-      if (args.doExistenceChecks) {
-        logger.info("Checking Instance MCF nodes (with Existence checks)");
-        // NOTE: If doExistenceChecks is true, we do a checkNodes() call *after* all instance MCF
-        // files are processed (via processNodes). This is so that the newly added schema, StatVar,
-        // etc. are known to the Existence Checker first, before existence checks are performed.
-        processor.checkNodes();
-      }
-
-      List<Mcf.McfGraph> nodesForStatProcessing = processor.nodesForVariousChecks;
-      if (args.resolutionMode != Args.ResolutionMode.NONE) {
-        if (args.resolutionMode == Args.ResolutionMode.FULL) {
-          // Find external IDs from in-memory MCF nodes and CSVs, and map them to DCIDs.
-          processor.lookupExternalIds();
-        }
-
-        // Having looked up the external IDs, resolve the instances.
-        logger.info("Resolving Instance MCF nodes");
-        nodesForStatProcessing = List.of(processor.resolveNodes());
-
-        // Resolution for table nodes will happen inside processTables().
-      }
-
-      // Add relevant nodes from instance MCFs to statChecker and check for value inconsistencies.
-      processor.processStats(nodesForStatProcessing);
-
-      if (!args.fileGroup.getCsvs().isEmpty()) {
-        String threadStr = "(with numThreads=" + args.numThreads + ")";
-        // Process all the tables.
-        if (args.resolutionMode == Args.ResolutionMode.FULL) {
-          logger.info("Re-loading, Checking and Resolving Table MCF files " + threadStr);
-        } else if (args.resolutionMode == Args.ResolutionMode.LOCAL) {
-          logger.info("Loading, Checking and Resolving Table MCF files " + threadStr);
-        } else {
-          logger.info("Loading and Checking Table MCF files " + threadStr);
-        }
-        processor.processTables();
-      } else if (args.fileGroup instanceof McfFileGroup
-          && ((McfFileGroup) args.fileGroup).getTmcfs() != null) {
-        // Sanity check the TMCF nodes.
-        logger.info("Loading and Checking Template MCF files");
-        processor.processNodes(Mcf.McfType.TEMPLATE_MCF);
-      }
-
-      // We've been adding stats to statChecker all along, now do the actual check.
-      processor.checkStats();
-    } catch (DCTooManyFailuresException | InterruptedException ex) {
-      // Only for DCTooManyFailuresException, we will dump the logCtx and exit.
-      logger.error("Aborting prematurely, see report.json.");
-      retVal = -1;
-    }
-
-    // Create and set runtime metadata before persisting log
-    if (!LogWrapper.TEST_MODE && args.includeRuntimeMetadata) {
-      long endTimeMillis = System.currentTimeMillis();
-      Debug.RuntimeMetadata runtimeMetadata =
-          RuntimeMetadataUtil.createRuntimeMetadata(
-              startTimeMillis, endTimeMillis, Processor.class);
-      processor.logCtx.setRuntimeMetadata(runtimeMetadata);
-    }
-
-    if (args.fileGroup instanceof McfFileGroup) {
-      McfFileGroup mcfGroup = (McfFileGroup) args.fileGroup;
-      if (mcfGroup.getMcfs() != null && !mcfGroup.getMcfs().isEmpty()) {
-        processor.logCtx.incrementInfoCounterBy("NumNodeSuccesses", processor.numMcfNodeSuccesses);
-      }
-    }
-    processor.logCtx.persistLog();
-    if (args.generateSummaryReport) {
-      SummaryReportGenerator.generateReportSummary(
-          args.outputDir,
-          processor.logCtx.getLog(),
-          processor.statChecker.getSVSummaryMap(),
-          processor.statChecker.getPlaceSeriesSummaryMap(),
-          processor.logCtx.getRuntimeMetadata().orElse(null));
-    }
-    return retVal;
+    return process(
+        args,
+        CsvChunkSplitter.DEFAULT_CHUNK_BYTES,
+        McfChunkSplitter.DEFAULT_CHUNK_BYTES,
+        ParallelMcfProcessor.DEFAULT_STREAM_THRESHOLD_BYTES);
   }
 
-  private Processor(Args args) {
+  static Integer process(
+      Args args, int csvChunkBytes, int mcfChunkBytes, long mcfStreamThresholdBytes)
+      throws IOException, TemplateException {
+    Integer retVal = 0;
+    long startTimeMillis = System.currentTimeMillis();
+    Processor processor =
+        new Processor(args, csvChunkBytes, mcfChunkBytes, mcfStreamThresholdBytes);
+    StatsBridge.ConsistencyAdjustments consistencyAdj = StatsBridge.ConsistencyAdjustments.ZERO;
+    boolean tableCountersEmitted = false;
+    try {
+      try {
+        // Load instance MCF / JSON-LD files (parallel chunked or 2-pass streaming for large MCFs).
+        if (args.doExistenceChecks) {
+          logger.info("Loading Instance MCF files into memory");
+        } else {
+          logger.info("Loading and Checking Instance MCF files (without Existence checks)");
+        }
+        processor.processInstanceNodes();
+
+        if (processor.mcfProcessor.isStreamingActive()) {
+          // 2-pass bounded-memory streaming path for large standalone .mcf inputs.
+          if (args.resolutionMode == Args.ResolutionMode.FULL) {
+            processor.lookupExternalIds();
+          }
+          if (args.resolutionMode != Args.ResolutionMode.NONE) {
+            logger.info("Resolving Instance MCF nodes");
+          }
+          processor.mcfProcessor.finishStreamingPass2();
+        } else {
+          // In-memory parallel path for small/medium .mcf and .jsonld inputs.
+          if (args.doExistenceChecks) {
+            logger.info("Checking Instance MCF nodes (with Existence checks)");
+            // NOTE: If doExistenceChecks is true, we do a checkNodes() call *after* all instance
+            // MCF files are processed (via processInstanceNodes). This is so that newly added
+            // schema, StatVar, etc. are known to the Existence Checker before checks run.
+            processor.checkNodes();
+          }
+
+          List<Mcf.McfGraph> nodesForStatProcessing = processor.nodesForVariousChecks;
+          if (args.resolutionMode != Args.ResolutionMode.NONE) {
+            if (args.resolutionMode == Args.ResolutionMode.FULL) {
+              // Find external IDs from in-memory MCF nodes and CSVs, and map them to DCIDs.
+              processor.lookupExternalIds();
+            }
+
+            // Having looked up the external IDs, resolve the instances.
+            logger.info("Resolving Instance MCF nodes");
+            nodesForStatProcessing = List.of(processor.resolveNodes());
+
+            // Resolution for table nodes will happen inside processTables().
+          }
+
+          // Add relevant nodes from instance MCFs to statChecker and check inconsistencies.
+          for (Mcf.McfGraph g : nodesForStatProcessing) {
+            processor.statsBridge.processInstanceGraph(g);
+          }
+        }
+
+        if (!args.fileGroup.getCsvs().isEmpty()) {
+          String threadStr = "(with numThreads=" + args.numThreads + ")";
+          // Process all the tables.
+          if (args.resolutionMode == Args.ResolutionMode.FULL) {
+            logger.info("Re-loading, Checking and Resolving Table MCF files " + threadStr);
+          } else if (args.resolutionMode == Args.ResolutionMode.LOCAL) {
+            logger.info("Loading, Checking and Resolving Table MCF files " + threadStr);
+          } else {
+            logger.info("Loading and Checking Table MCF files " + threadStr);
+          }
+          processor.processTables();
+        } else if (args.fileGroup instanceof McfFileGroup
+            && ((McfFileGroup) args.fileGroup).getTmcfs() != null) {
+          // Sanity check the TMCF nodes.
+          logger.info("Loading and Checking Template MCF files");
+          processor.processTemplateNodes();
+        }
+
+        // Finalize any deferred/spilled consistency checks.
+        consistencyAdj = processor.statsBridge.finalizeConsistencyCheck(processor.logCtx);
+        if (processor.tableProcessor.hasCompletedAnyCsv()) {
+          processor.emitTableSuccessCounters(consistencyAdj);
+          tableCountersEmitted = true;
+        }
+        if (consistencyAdj.inconsistentObsCount > 0 && processor.logCtx.hasTooManyFailures()) {
+          throw new DCTooManyFailuresException("encountered too many failures");
+        }
+
+        // We've been adding stats to statChecker all along, now do the actual check.
+        processor.checkStats();
+      } catch (DCTooManyFailuresException | InterruptedException ex) {
+        // Only for DCTooManyFailuresException, we will dump the logCtx and exit.
+        logger.error("Aborting prematurely, see report.json.");
+        retVal = -1;
+      }
+
+      // Create and set runtime metadata before persisting log.
+      if (!LogWrapper.TEST_MODE && args.includeRuntimeMetadata) {
+        long endTimeMillis = System.currentTimeMillis();
+        Debug.RuntimeMetadata runtimeMetadata =
+            RuntimeMetadataUtil.createRuntimeMetadata(
+                startTimeMillis, endTimeMillis, Processor.class);
+        processor.logCtx.setRuntimeMetadata(runtimeMetadata);
+      }
+
+      if (!tableCountersEmitted && processor.tableProcessor.hasCompletedAnyCsv()) {
+        processor.emitTableSuccessCounters(consistencyAdj);
+      }
+      if (args.fileGroup instanceof McfFileGroup) {
+        McfFileGroup mcfGroup = (McfFileGroup) args.fileGroup;
+        if (mcfGroup.getMcfs() != null && !mcfGroup.getMcfs().isEmpty()) {
+          long totalMcfSuccesses =
+              processor.numMcfNodeSuccesses + processor.mcfProcessor.getNumMcfNodeSuccesses();
+          processor.logCtx.incrementInfoCounterBy("NumNodeSuccesses", totalMcfSuccesses);
+        }
+      }
+      if (processor.existenceChecker != null) {
+        processor.existenceChecker.flushCounters();
+      }
+      processor.logCtx.persistLog();
+      if (args.generateSummaryReport) {
+        SummaryReportGenerator.generateReportSummary(
+            args.outputDir,
+            processor.logCtx.getLog(),
+            processor.statChecker != null
+                ? processor.statChecker.getSVSummaryMap()
+                : Collections.emptyMap(),
+            processor.statChecker != null
+                ? processor.statChecker.getPlaceSeriesSummaryMap()
+                : Collections.emptyMap(),
+            processor.logCtx.getRuntimeMetadata().orElse(null));
+      }
+      return retVal;
+    } finally {
+      processor.shutdown();
+    }
+  }
+
+  private Processor(Args args, int csvChunkBytes, int mcfChunkBytes, long mcfStreamThresholdBytes) {
     logger.info("Command options: " + args.toString());
     logger.info("Tool Version: " + RuntimeMetadataUtil.getToolVersion(Processor.class));
     RuntimeMetadataUtil.getToolGitCommitHash()
@@ -164,7 +213,7 @@ public class Processor {
 
     // we initialize an httpClient regardless of args.doExistenceChecks
     // because other features might still make API calls
-    this.httpClient = HttpClient.newHttpClient();
+    this.httpClient = ApiHelper.newDefaultHttpClient();
     if (args.doExistenceChecks) {
       existenceChecker = new ExistenceChecker(this.httpClient, args.verbose, logCtx);
     }
@@ -181,40 +230,121 @@ public class Processor {
           new StatChecker(
               logCtx, samplePlaces, statVarState, existenceChecker, args.checkMeasurementResult);
     }
-    execService = Executors.newFixedThreadPool(args.numThreads);
+    this.statsBridge = new StatsBridge(statChecker);
+    this.statsBridge.configureSpillDirectory(args.outputDir);
+    this.statsBridge.configureSpillFinalizeThreads(args.numThreads);
+    this.execService = Executors.newFixedThreadPool(Math.max(1, args.numThreads));
+    this.tableProcessor =
+        new ParallelTableProcessor(
+            args,
+            execService,
+            logCtx,
+            existenceChecker,
+            idResolver,
+            statVarState,
+            statsBridge,
+            csvChunkBytes);
+    this.mcfProcessor =
+        new ParallelMcfProcessor(
+            args,
+            execService,
+            logCtx,
+            existenceChecker,
+            idResolver,
+            statVarState,
+            statsBridge,
+            mcfChunkBytes,
+            mcfStreamThresholdBytes);
   }
 
-  private void processNodes(Mcf.McfType type)
-      throws IOException, DCTooManyFailuresException, InterruptedException {
-    List<File> files;
+  private void shutdown() {
+    closeExistenceChecker();
+    if (statChecker != null) {
+      statChecker.close();
+    }
+    execService.shutdown();
+    try {
+      if (!execService.awaitTermination(5, TimeUnit.SECONDS)) {
+        execService.shutdownNow();
+      }
+    } catch (InterruptedException ie) {
+      execService.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
+  }
 
-    if (type == Mcf.McfType.INSTANCE_MCF) {
-      if (args.fileGroup instanceof McfFileGroup) {
-        files = ((McfFileGroup) args.fileGroup).getMcfs();
-      } else if (args.fileGroup instanceof JsonLdFileGroup) {
-        files = ((JsonLdFileGroup) args.fileGroup).getJsonLds();
-      } else {
-        throw new IllegalArgumentException(
-            "Unsupported file group type for Instance MCF processing: "
-                + args.fileGroup.getClass().getName());
+  private void closeExistenceChecker() {
+    if (existenceChecker != null) {
+      existenceChecker.close();
+    }
+  }
+
+  private void emitTableSuccessCounters(StatsBridge.ConsistencyAdjustments adj) {
+    long finalRowSuccesses = tableProcessor.getTotalRowSuccesses() - adj.failedRows;
+    long finalNodeSuccesses = tableProcessor.getTotalNodeSuccesses() - adj.failedNodes;
+    long finalPvSuccesses = tableProcessor.getTotalPvSuccesses() - adj.failedPvs;
+    logCtx.incrementInfoCounterBy("NumRowSuccesses", finalRowSuccesses);
+    logCtx.incrementInfoCounterBy("NumNodeSuccesses", finalNodeSuccesses);
+    logCtx.incrementInfoCounterBy("NumPVSuccesses", finalPvSuccesses);
+  }
+
+  private void processInstanceNodes()
+      throws IOException, DCTooManyFailuresException, InterruptedException {
+    if (args.fileGroup instanceof McfFileGroup) {
+      List<File> mcfFiles = ((McfFileGroup) args.fileGroup).getMcfs();
+      mcfProcessor.processInstanceMcfFiles(mcfFiles, nodesForVariousChecks);
+    } else if (args.fileGroup instanceof JsonLdFileGroup) {
+      List<File> jsonLdFiles = ((JsonLdFileGroup) args.fileGroup).getJsonLds();
+      for (File f : jsonLdFiles) {
+        processJsonLdFile(f);
       }
     } else {
-      if (!(args.fileGroup instanceof McfFileGroup)) {
-        throw new IllegalArgumentException("Template MCF processing requires an McfFileGroup.");
-      }
-      files = ((McfFileGroup) args.fileGroup).getTmcfs();
+      throw new IllegalArgumentException(
+          "Unsupported file group type for Instance MCF processing: "
+              + args.fileGroup.getClass().getName());
     }
+  }
 
-    for (File f : files) {
-      processNodes(type, f);
+  private void processJsonLdFile(File file)
+      throws IOException, DCTooManyFailuresException, InterruptedException {
+    if (args.verbose) logger.info("Checking {}", file.getName());
+    long numNodesProcessed;
+    try (InputStream is = new FileInputStream(file)) {
+      Mcf.McfGraph n = JsonLdParser.parse(is);
+      processLoadedGraph(n, Mcf.McfType.INSTANCE_MCF);
+      numNodesProcessed = n.getNodesCount();
+      logCtx.trackStatus(numNodesProcessed, "nodes processed");
+    }
+    logger.info("Checked {} with {} nodes", file.getName(), numNodesProcessed);
+  }
+
+  private void processTemplateNodes()
+      throws IOException, DCTooManyFailuresException, InterruptedException {
+    if (!(args.fileGroup instanceof McfFileGroup)) {
+      throw new IllegalArgumentException("Template MCF processing requires an McfFileGroup.");
+    }
+    List<File> files = ((McfFileGroup) args.fileGroup).getTmcfs();
+    for (File file : files) {
+      long numNodesProcessed = 0;
+      if (args.verbose) logger.info("Checking {}", file.getName());
+      try (McfParser parser =
+          McfParser.init(Mcf.McfType.TEMPLATE_MCF, file.getPath(), false, logCtx)) {
+        Mcf.McfGraph n;
+        while ((n = parser.parseNextNode()) != null) {
+          processLoadedGraph(n, Mcf.McfType.TEMPLATE_MCF);
+          numNodesProcessed++;
+          if (!logCtx.trackStatus(1, "nodes processed")) {
+            throw new DCTooManyFailuresException("encountered too many failures");
+          }
+        }
+      }
+      logger.info("Checked {} with {} nodes", file.getName(), numNodesProcessed);
     }
   }
 
   private void processLoadedGraph(Mcf.McfGraph n, Mcf.McfType type)
       throws IOException, InterruptedException {
-    n =
-        McfMutator.mutate(
-            n.toBuilder(), logCtx, /* isBaseDc= */ true, /* generateFallbacks= */ false);
+    n = McfMutator.mutateIfNeeded(n, logCtx, /* isBaseDc= */ true, /* generateFallbacks= */ false);
 
     if (idResolver != null && type == Mcf.McfType.INSTANCE_MCF) {
       idResolver.addLocalGraph(n);
@@ -236,226 +366,26 @@ public class Processor {
     }
   }
 
-  private void processNodes(Mcf.McfType type, File file)
-      throws IOException, DCTooManyFailuresException, InterruptedException {
-    long numNodesProcessed = 0;
-    if (args.verbose) logger.info("Checking {}", file.getName());
-
-    if (file.getPath().contains(".jsonld")) {
-      try (java.io.InputStream is = new java.io.FileInputStream(file)) {
-        Mcf.McfGraph n = JsonLdParser.parse(is);
-        processLoadedGraph(n, type);
-        numNodesProcessed = n.getNodesCount();
-        logCtx.trackStatus(numNodesProcessed, "nodes processed");
-      }
-    } else {
-      McfParser parser = McfParser.init(type, file.getPath(), false, logCtx);
-      Mcf.McfGraph n;
-      while ((n = parser.parseNextNode()) != null) {
-        processLoadedGraph(n, type);
-        numNodesProcessed++;
-        if (!logCtx.trackStatus(1, "nodes processed")) {
-          throw new DCTooManyFailuresException("encountered too many failures");
-        }
-      }
-    }
-    logger.info("Checked {} with {} nodes", file.getName(), numNodesProcessed);
-  }
-
   private void processTables()
       throws IOException, DCTooManyFailuresException, InterruptedException {
-    // Parallelize
-    if (args.verbose) {
-      if (args.fileGroup instanceof McfFileGroup) {
-        logger.info("TMCF " + ((McfFileGroup) args.fileGroup).getTmcf().getName());
-      }
-    }
-
-    List<Callable<Void>> cbs = new ArrayList<Callable<Void>>(args.fileGroup.getCsvs().size());
-    for (File csvFile : args.fileGroup.getCsvs()) {
-      cbs.add(
-          new Callable<Void>() {
-            @Override
-            public Void call() throws Exception {
-              processTable(csvFile);
-              return null;
-            }
-          });
-    }
-
-    var futures = execService.invokeAll(cbs);
-    for (var f : futures) {
-      try {
-        f.get();
-      } catch (ExecutionException ex) {
-        ex.getCause().printStackTrace();
-        throw new DCTooManyFailuresException("Fatal error processing CSVs!");
-      }
-    }
-
-    if (existenceChecker != null) existenceChecker.drainRemoteCalls();
-  }
-
-  // This is a thread-safe function invoked in parallel per CSV file.
-  private void processTable(File csvFile)
-      throws IOException, DCTooManyFailuresException, InterruptedException {
-    logger.info("Checking CSV " + csvFile.getPath());
-    interface GraphSupplier {
-      Mcf.McfGraph get() throws java.io.IOException, InterruptedException;
-    }
-
-    GraphSupplier parser;
     McfFileGroup mcfGroup = (McfFileGroup) args.fileGroup;
-    TmcfCsvParser tParser =
-        TmcfCsvParser.init(
-            mcfGroup.getTmcf().getPath(), csvFile.getPath(), args.fileGroup.delimiter(), logCtx);
-    if (tParser == null) {
-      throw new DCTooManyFailuresException("processTables encountered too many failures");
+    File tmcfFile = mcfGroup.getTmcf();
+    if (args.verbose) {
+      logger.info("TMCF " + tmcfFile.getName());
     }
-    parser = () -> tParser.parseNextRow();
-
-    WriterPair writerPair =
-        new WriterPair(
-            args,
-            Args.OutputFileType.TABLE_MCF_NODES,
-            Args.OutputFileType.FAILED_TABLE_MCF_NODES,
-            csvFile);
-
-    Mcf.McfGraph g;
-    int numNodeSuccesses = 0, numPVSuccesses = 0, numRowSuccesses = 0, numRowsProcessed = 0;
-    Map<Mcf.McfStatVarObsSeries.Key, Mcf.McfStatVarObsSeries.Builder> groupedObservations =
-        new HashMap<>();
-    while ((g = parser.get()) != null) {
-      g =
-          McfMutator.mutate(
-              g.toBuilder(), logCtx, /* isBaseDc= */ true, /* generateFallbacks= */ false);
-
-      // The mutator may have generated nodes from complex values (e.g., Quantity). These are
-      // emitted with this row, so make them known to the existence checker before checking
-      // references to them.
-      if (existenceChecker != null) {
-        existenceChecker.addComplexValueNodes(g);
-      }
-
-      // This will set counters/messages in logCtx.
-      boolean success =
-          McfChecker.check(
-              g,
-              existenceChecker,
-              statVarState,
-              args.checkObservationAbout,
-              args.allowNonNumericStatVarObservation,
-              logCtx);
-
-      if (args.resolutionMode != Args.ResolutionMode.NONE) {
-        g = resolveCommon(g, writerPair);
-      } else {
-        if (args.outputFiles != null) {
-          writerPair.writeSuccess(g);
-        }
-      }
-
-      // Add relevant nodes from graph to statChecker and check for value inconsistencies.
-      success &= processStats(List.of(g));
-      if (success) {
-        numRowSuccesses++;
-        numNodeSuccesses += g.getNodesCount();
-        for (var kv : g.getNodesMap().entrySet()) {
-          numPVSuccesses += kv.getValue().getPvsCount();
-        }
-      }
-      numRowsProcessed++;
-
-      if (args.generateOptimizedGraph) {
-        // Extract observations immediately to free memory
-        List<McfStatVarObsSeries> extractedObservations = extractObservationsFromGraph(g);
-        // Group observations incrementally by key to reduce memory usage
-        for (McfStatVarObsSeries obs : extractedObservations) {
-          McfStatVarObsSeries.Key key = obs.getKey();
-          groupedObservations
-              .computeIfAbsent(key, k -> McfStatVarObsSeries.newBuilder().setKey(k))
-              .addAllSvObsList(obs.getSvObsListList());
-        }
-      }
-      if (!logCtx.trackStatus(1, "rows processed")) {
-        throw new DCTooManyFailuresException("encountered too many failures");
-      }
-    }
-    if (args.generateOptimizedGraph) {
-      String filePath =
-          Paths.get(
-                  args.outputDir.toString(),
-                  FilenameUtils.removeExtension(csvFile.getName()) + "_optimized_graph.pb")
-              .toString();
-      logger.info("Writing optimized graph file to {}", filePath);
-      // Build and write optimized graphs directly from grouped observations
-      try (FileOutputStream output = new FileOutputStream(filePath);
-          BufferedOutputStream outStream = new BufferedOutputStream(output)) {
-
-        for (Mcf.McfStatVarObsSeries.Builder builder : groupedObservations.values()) {
-          McfOptimizedGraph graph =
-              McfOptimizedGraph.newBuilder().setSvObsSeries(builder.build()).build();
-          graph.writeDelimitedTo(output);
-        }
-      } catch (IOException e) {
-        e.printStackTrace();
-      }
-    }
-    logCtx.incrementInfoCounterBy("NumRowSuccesses", numRowSuccesses);
-    logCtx.incrementInfoCounterBy("NumNodeSuccesses", numNodeSuccesses);
-    logCtx.incrementInfoCounterBy("NumPVSuccesses", numPVSuccesses);
-    logger.info(
-        "Checked "
-            + (args.resolutionMode != Args.ResolutionMode.NONE ? "and Resolved " : "")
-            + "CSV {} ({}"
-            + " rows, {} nodes)",
-        csvFile.getName(),
-        numRowsProcessed,
-        numNodeSuccesses);
-    writerPair.close();
+    // Compile TMCF once per processTables() call (not once per CSV file).
+    CompiledTmcf compiledTmcf = CompiledTmcf.compile(tmcfFile.getPath(), logCtx);
+    tableProcessor.processTables(compiledTmcf, args.fileGroup.getCsvs());
   }
 
-  // Called only when existenceChecker is enabled.
+  // Called only when existenceChecker is enabled (in-memory mode).
   private void checkNodes() throws IOException, InterruptedException, DCTooManyFailuresException {
-    for (Mcf.McfGraph n : nodesForVariousChecks) {
-      if (McfChecker.check(n, existenceChecker, statVarState, logCtx)) {
-        numMcfNodeSuccesses += n.getNodesCount();
-      }
-      if (!logCtx.trackStatus(n.getNodesCount(), "nodes checked")) {
-        throw new DCTooManyFailuresException("checkNodes encountered too many failures");
-      }
-    }
-    existenceChecker.drainRemoteCalls();
+    mcfProcessor.checkInMemoryNodes(nodesForVariousChecks);
   }
 
-  // Called only when resolution is enabled.
+  // Called only when resolution is enabled (in-memory mode).
   private Mcf.McfGraph resolveNodes() throws IOException {
-    var writerPair =
-        new WriterPair(
-            args,
-            Args.OutputFileType.INSTANCE_MCF_NODES,
-            Args.OutputFileType.FAILED_INSTANCE_MCF_NODES,
-            null);
-    var result = resolveCommon(McfUtil.mergeGraphs(nodesForVariousChecks), writerPair);
-    writerPair.close();
-    return result;
-  }
-
-  private Mcf.McfGraph resolveCommon(Mcf.McfGraph mcfGraph, WriterPair writerPair)
-      throws IOException {
-    McfResolver resolver = new McfResolver(mcfGraph, args.verbose, idResolver, logCtx);
-    resolver.resolve();
-    if (args.outputFiles != null) {
-      var resolved = resolver.resolvedGraph();
-      if (!resolved.getNodesMap().isEmpty()) {
-        writerPair.writeSuccess(resolved);
-      }
-      var failed = resolver.failedGraph();
-      if (!failed.getNodesMap().isEmpty()) {
-        writerPair.writeFailure(failed);
-      }
-    }
-    return resolver.resolvedGraph();
+    return mcfProcessor.resolveAndStreamInMemory(nodesForVariousChecks);
   }
 
   // Process all the CSV tables to load all external IDs.
@@ -467,80 +397,34 @@ public class Processor {
     }
     LogWrapper dummyLog = new LogWrapper(Debug.Log.newBuilder());
     logger.info("Processing External IDs from Instance MCF nodes");
-    for (var g : nodesForVariousChecks) {
-      for (var idAndNode : g.getNodesMap().entrySet()) {
-        idResolver.submitNode(idAndNode.getValue());
-      }
-      if (!dummyLog.trackStatus(g.getNodesCount(), "nodes processed")) {
-        System.err.println("Too Many Errors ::\n" + dummyLog.dumpLog());
-        throw new DCTooManyFailuresException("encountered too many failures");
+    if (mcfProcessor.isStreamingActive()) {
+      mcfProcessor.submitStreamingExternalIds(dummyLog);
+    } else {
+      for (var g : nodesForVariousChecks) {
+        for (var idAndNode : g.getNodesMap().entrySet()) {
+          if (McfUtil.isResolvableType(idAndNode.getValue())) {
+            idResolver.submitNode(idAndNode.getValue());
+          }
+        }
+        if (!dummyLog.trackStatus(g.getNodesCount(), "nodes processed")) {
+          System.err.println("Too Many Errors ::\n" + dummyLog.dumpLog());
+          throw new DCTooManyFailuresException("encountered too many failures");
+        }
       }
     }
 
-    logger.info(
-        "Loading and Processing External IDs from Table MCF files (with numThreads="
-            + args.numThreads
-            + ")");
-
-    List<Callable<Void>> cbs = new ArrayList<Callable<Void>>(args.fileGroup.getCsvs().size());
-    for (File csvFile : args.fileGroup.getCsvs()) {
-      cbs.add(
-          new Callable<Void>() {
-            @Override
-            public Void call() throws Exception {
-              lookupExternalIdsFromTable(csvFile, dummyLog);
-              return null;
-            }
-          });
-    }
-
-    var futures = execService.invokeAll(cbs);
-    for (var f : futures) {
-      try {
-        f.get();
-      } catch (ExecutionException ex) {
-        ex.getCause().printStackTrace();
-        throw new DCTooManyFailuresException("Fatal error during resolution!");
-      }
+    List<File> csvs = args.fileGroup.getCsvs();
+    if (!csvs.isEmpty()) {
+      logger.info(
+          "Loading and Processing External IDs from Table MCF files (with numThreads="
+              + args.numThreads
+              + ")");
+      CompiledTmcf dummyCompiledTmcf =
+          CompiledTmcf.compile(((McfFileGroup) args.fileGroup).getTmcf().getPath(), dummyLog);
+      tableProcessor.lookupExternalIdsFromTables(dummyCompiledTmcf, csvs, dummyLog);
     }
 
     idResolver.drainRemoteCalls();
-  }
-
-  // This is a thread-safe function invoked in parallel per CSV file.
-  private void lookupExternalIdsFromTable(File csvFile, LogWrapper dummyLog)
-      throws DCTooManyFailuresException, IOException, InterruptedException {
-    if (args.verbose) logger.info("Reading external IDs from CSV " + csvFile.getPath());
-    TmcfCsvParser parser =
-        TmcfCsvParser.init(
-            ((McfFileGroup) args.fileGroup).getTmcf().getPath(),
-            csvFile.getPath(),
-            args.fileGroup.delimiter(),
-            dummyLog);
-    if (parser == null) return;
-    Mcf.McfGraph g;
-    while ((g = parser.parseNextRow()) != null) {
-      for (var idAndNode : g.getNodesMap().entrySet()) {
-        idResolver.submitNode(idAndNode.getValue());
-      }
-      if (!dummyLog.trackStatus(1, "rows processed")) {
-        System.err.println("Too Many Errors ::\n" + dummyLog.dumpLog());
-        throw new DCTooManyFailuresException("encountered too many failures");
-      }
-    }
-  }
-
-  // If statCheck is not null, Add stats from graphs and check for any value inconsistencies. Return
-  // false if there are value inconsistencies found. All stats will still be added even if there are
-  // value inconsistencies.
-  private boolean processStats(List<Mcf.McfGraph> graphs) {
-    if (statChecker == null) return true;
-    boolean errorFound = false;
-    for (Mcf.McfGraph g : graphs) {
-      statChecker.extractStatsFromGraph(g);
-      errorFound |= statChecker.checkSvObsInGraph(g);
-    }
-    return errorFound;
   }
 
   private void checkStats() throws IOException, InterruptedException {
@@ -550,35 +434,7 @@ public class Processor {
     statChecker.fetchSamplePlaceNames(httpClient);
   }
 
-  /**
-   * Extracts StatVarObservation series from a graph for memory-efficient processing. This method
-   * immediately converts observations to their optimized representation, allowing the original
-   * graph to be garbage collected.
-   *
-   * @param graph The McfGraph to extract observations from
-   * @return List of McfStatVarObsSeries extracted from the graph, empty if no observations found
-   */
-  private List<McfStatVarObsSeries> extractObservationsFromGraph(Mcf.McfGraph graph) {
-    List<McfStatVarObsSeries> observations = new ArrayList<>();
-
-    for (Map.Entry<String, Mcf.McfGraph.PropertyValues> entry : graph.getNodesMap().entrySet()) {
-      Mcf.McfGraph.PropertyValues pv = entry.getValue();
-      if (GraphUtils.isObservation(pv)) {
-        try {
-          McfStatVarObsSeries svo =
-              GraphUtils.convertMcfGraphToMcfStatVarObsSeries(entry.getKey(), pv);
-          observations.add(svo);
-        } catch (IllegalArgumentException e) {
-          // Log and skip invalid observations
-          logger.warn("Skipping invalid observation: " + e.getMessage());
-        }
-      }
-    }
-
-    return observations;
-  }
-
-  private static class DCTooManyFailuresException extends Exception {
+  static class DCTooManyFailuresException extends Exception {
     public DCTooManyFailuresException(String message) {
       super(message);
     }
