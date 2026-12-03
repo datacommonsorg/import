@@ -23,10 +23,12 @@ import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.values.PCollection;
 import org.datacommons.ingestion.data.Edge;
+import org.datacommons.ingestion.data.LinkedEdge;
 import org.datacommons.ingestion.data.Node;
 import org.datacommons.ingestion.data.Observation;
 import org.datacommons.ingestion.data.TimeSeries;
 import org.datacommons.ingestion.spanner.model.EdgeRecord;
+import org.datacommons.ingestion.spanner.model.LinkedEdgeRecord;
 import org.datacommons.ingestion.spanner.model.NodeRecord;
 import org.datacommons.ingestion.spanner.model.ObservationRecord;
 import org.datacommons.ingestion.spanner.model.TimeSeriesRecord;
@@ -69,6 +71,7 @@ public class SpannerClient implements Serializable {
   private final String spannerDatabaseId;
   private final String nodeTableName;
   private final String edgeTableName;
+  private final String linkedEdgeTableName;
   private final String timeSeriesTableName;
   private final String observationTableName;
   private final int numShards;
@@ -80,6 +83,7 @@ public class SpannerClient implements Serializable {
     this.spannerDatabaseId = builder.spannerDatabaseId;
     this.nodeTableName = builder.nodeTableName;
     this.edgeTableName = builder.edgeTableName;
+    this.linkedEdgeTableName = builder.linkedEdgeTableName;
     this.timeSeriesTableName = builder.timeSeriesTableName;
     this.observationTableName = builder.observationTableName;
     this.numShards = builder.numShards;
@@ -225,6 +229,10 @@ public class SpannerClient implements Serializable {
     return EdgeRecord.from(edge).toMutation(this.edgeTableName);
   }
 
+  public Mutation toLinkedEdgeMutation(LinkedEdge linkedEdge) {
+    return LinkedEdgeRecord.from(linkedEdge).toMutation(this.linkedEdgeTableName);
+  }
+
   public Mutation toTimeSeriesMutation(TimeSeries obs) {
     return TimeSeriesRecord.from(obs).toMutation(this.timeSeriesTableName);
   }
@@ -273,6 +281,10 @@ public class SpannerClient implements Serializable {
     return edgeTableName;
   }
 
+  public String getLinkedEdgeTableName() {
+    return linkedEdgeTableName;
+  }
+
   public String getTimeSeriesTableName() {
     return timeSeriesTableName;
   }
@@ -312,6 +324,7 @@ public class SpannerClient implements Serializable {
             + "spannerDatabaseId='%s', "
             + "nodeTableName='%s', "
             + "edgeTableName='%s', "
+            + "linkedEdgeTableName='%s', "
             + "timeSeriesTableName='%s', "
             + "observationTableName='%s'"
             + "}",
@@ -320,6 +333,7 @@ public class SpannerClient implements Serializable {
         spannerDatabaseId,
         nodeTableName,
         edgeTableName,
+        linkedEdgeTableName,
         timeSeriesTableName,
         observationTableName);
   }
@@ -330,6 +344,7 @@ public class SpannerClient implements Serializable {
     private String spannerDatabaseId;
     private String nodeTableName = "Node";
     private String edgeTableName = "Edge";
+    private String linkedEdgeTableName = "LinkedEdge";
     private String timeSeriesTableName = "TimeSeries";
     private String observationTableName = "Observation";
     private int numShards = 0;
@@ -359,6 +374,11 @@ public class SpannerClient implements Serializable {
 
     public Builder edgeTableName(String edgeTableName) {
       this.edgeTableName = edgeTableName;
+      return this;
+    }
+
+    public Builder linkedEdgeTableName(String linkedEdgeTableName) {
+      this.linkedEdgeTableName = linkedEdgeTableName;
       return this;
     }
 
