@@ -120,7 +120,8 @@ public class GenerateEmbeddingContentFnTest {
                 List.of("subject_id", "name"),
                 "Class",
                 List.of("name", "description")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     assertEquals(
         Set.of("subject_id", "name"),
@@ -148,7 +149,8 @@ public class GenerateEmbeddingContentFnTest {
                 List.of("subject_id", "name"),
                 "Class",
                 List.of("name", "description", "alternateName")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     assertTrue(
         GenerateEmbeddingContentFn.getEmbeddingPredicates(List.of("StatisticalVariable"), spec)
@@ -173,7 +175,8 @@ public class GenerateEmbeddingContentFnTest {
                 List.of("name", "description"),
                 "PredicateOnly",
                 List.of("description")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     Map<String, String> statVarMap =
         GenerateEmbeddingContentFn.buildBaseContentMap(
@@ -201,7 +204,8 @@ public class GenerateEmbeddingContentFnTest {
             "text-embedding-005",
             "RETRIEVAL_QUERY",
             Map.of("Class", List.of("name", "description")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     PropertyValues pvs = FARM_GRAPH.getNodesMap().get("Farm");
 
@@ -219,7 +223,8 @@ public class GenerateEmbeddingContentFnTest {
             "text-embedding-005",
             "RETRIEVAL_QUERY",
             Map.of("Class", List.of("name", "description")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     McfGraph longFarmGraph =
         McfGraph.newBuilder()
@@ -268,7 +273,8 @@ public class GenerateEmbeddingContentFnTest {
                 List.of("subject_id", "name"),
                 "Entity",
                 List.of("subject_id", "name")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     EmbeddingContent content =
         GenerateEmbeddingContentFn.buildEmbeddingContent(STAT_VAR_GRAPH, spec);
@@ -296,7 +302,8 @@ public class GenerateEmbeddingContentFnTest {
             "gemini-embedding-001",
             "RETRIEVAL_DOCUMENT",
             Map.of("Class", List.of("name", "description")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     EmbeddingContent content = GenerateEmbeddingContentFn.buildEmbeddingContent(FARM_GRAPH, spec);
 
@@ -319,7 +326,8 @@ public class GenerateEmbeddingContentFnTest {
             "gemini-embedding-001",
             "RETRIEVAL_DOCUMENT",
             Map.of("StatisticalVariable", List.of("subject_id", "name")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     assertNull(GenerateEmbeddingContentFn.buildEmbeddingContent(BLANK_NAME_GRAPH, spec));
     assertNull(GenerateEmbeddingContentFn.buildEmbeddingContent(UNMATCHED_TYPE_GRAPH, spec));
@@ -338,7 +346,8 @@ public class GenerateEmbeddingContentFnTest {
                 List.of("subject_id", "name"),
                 "Topic",
                 List.of("subject_id", "name")),
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     PCollection<McfGraph> candidates = pipeline.apply(Create.of(STAT_VAR_GRAPH, BLANK_NAME_GRAPH));
     PCollection<EmbeddingContent> contents =
@@ -358,5 +367,39 @@ public class GenerateEmbeddingContentFnTest {
                 expectedJson,
                 List.of("StatisticalVariable")));
     pipeline.run();
+  }
+
+  @Test
+  public void testBuildEmbeddingContent_emptyNodeTypesDefaultsToName() {
+    EmbeddingSpec dcpEntitySpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            /* nodeTypes= */ Map.of(),
+            NodeFilterType.NO_FILTER,
+            List.of("StatisticalVariable", "Class"));
+
+    McfGraph farmEntity =
+        McfGraph.newBuilder()
+            .putNodes(
+                "farm/1",
+                PropertyValues.newBuilder()
+                    .putPvs("dcid", McfUtil.newValues(ValueType.TEXT, "farm/1"))
+                    .putPvs("name", McfUtil.newValues(ValueType.TEXT, "Sunny Farm"))
+                    .putPvs("typeOf", McfUtil.newValues(ValueType.RESOLVED_REF, "Farm"))
+                    .build())
+            .build();
+
+    assertEquals(
+        Set.of("name"),
+        GenerateEmbeddingContentFn.getEmbeddingNodeFields(List.of("Farm"), dcpEntitySpec));
+
+    EmbeddingContent content =
+        GenerateEmbeddingContentFn.buildEmbeddingContent(farmEntity, dcpEntitySpec);
+    assertNotNull(content);
+    assertEquals("farm/1", content.subjectId());
+    assertEquals("{\"name\":\"Sunny Farm\"}", content.embeddingContentJson());
   }
 }

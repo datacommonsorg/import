@@ -114,11 +114,51 @@ public class EmbeddingConfigTest {
   }
 
   @Test
-  public void testLoad_fromPackagedResource() {
-    EmbeddingConfig config = EmbeddingConfig.load("embedding/default.json");
-    assertEquals(2, config.specs().size());
+  public void testLoad_baseDcConfig() {
+    EmbeddingConfig config = EmbeddingConfig.load("embedding/base_dc.json");
+    assertEquals(3, config.specs().size());
     assertEquals("base_text_embedding", config.specs().get(0).embeddingLabel());
     assertEquals("type_embedding", config.specs().get(1).embeddingLabel());
+    assertEquals(EmbeddingSpec.NodeFilterType.ENTITY_TYPES, config.specs().get(1).nodeFilterType());
+
+    EmbeddingSpec entitySpec = config.specs().get(2);
+    assertEquals("entity_embedding", entitySpec.embeddingLabel());
+    assertEquals(EmbeddingSpec.NodeFilterType.NO_FILTER, entitySpec.nodeFilterType());
+    assertEquals(130, entitySpec.nodeTypes().size());
+    assertEquals(List.of("name"), entitySpec.nodeTypes().get("FireEvent"));
+    assertEquals(List.of("name"), entitySpec.nodeTypes().get("PowerPlant"));
+    assertEquals(List.of("name"), entitySpec.nodeTypes().get("WaterspoutEvent"));
+    assertEquals(List.of(), entitySpec.excludedNodeTypes());
+  }
+
+  @Test
+  public void testLoad_dcpConfig() {
+    EmbeddingConfig dcpConfig = EmbeddingConfig.load("embedding/dcp.json");
+    assertEquals(3, dcpConfig.specs().size());
+    assertEquals("base_text_embedding", dcpConfig.specs().get(0).embeddingLabel());
+    assertEquals("type_embedding", dcpConfig.specs().get(1).embeddingLabel());
+    assertEquals(
+        EmbeddingSpec.NodeFilterType.ENTITY_TYPES, dcpConfig.specs().get(1).nodeFilterType());
+
+    EmbeddingSpec entitySpec = dcpConfig.specs().get(2);
+    assertEquals("entity_embedding", entitySpec.embeddingLabel());
+    assertEquals(EmbeddingSpec.NodeFilterType.NO_FILTER, entitySpec.nodeFilterType());
+    assertEquals(List.of(), entitySpec.getNodeTypeNames());
+    assertEquals(
+        List.of(
+            "Quantity",
+            "Observation",
+            "StatVarGroup",
+            "StatisticalVariable",
+            "Property",
+            "StatVarGroupSpec",
+            "Class",
+            "Topic",
+            "Provenance",
+            "Dataset",
+            "QuantityRange",
+            "UnitOfMeasure"),
+        entitySpec.excludedNodeTypes());
   }
 
   @Test
