@@ -24,6 +24,13 @@ public class ExistenceChecker {
   private static final Set<String> SCHEMA_PROPERTIES =
       Set.of(Vocabulary.DOMAIN_INCLUDES, Vocabulary.RANGE_INCLUDES, Vocabulary.SUB_CLASS_OF);
 
+  // Types of the nodes that McfMutator generates from complex values.
+  private static final Set<String> COMPLEX_VALUE_TYPES =
+      Set.of(
+          Vocabulary.QUANTITY_TYPE,
+          Vocabulary.QUANTITY_RANGE_TYPE,
+          Vocabulary.GEO_COORDINATES_TYPE);
+
   // Batching thresholds.  Allow tests to set this.
   public static int DC_CALL_BATCH_LIMIT = 1000;
   public static int MAX_PENDING_CALLS = 100000;
@@ -61,8 +68,15 @@ public class ExistenceChecker {
 
   public synchronized void submitNodeCheck(String node, LogCb logCb)
       throws IOException, InterruptedException {
+    submitNodeCheck(node, Set.of(), logCb);
+  }
+
+  // Like submitNodeCheck(node, logCb), but also treats DCIDs in extraLocalNodes (e.g., entities
+  // created in the same CSV row) as existing without storing them in existingNodesOrTriples.
+  public synchronized void submitNodeCheck(String node, Set<String> extraLocalNodes, LogCb logCb)
+      throws IOException, InterruptedException {
     logCtx.incrementInfoCounterBy("Existence_NumChecks", 1);
-    if (checkLocal(node, Vocabulary.TYPE_OF, "", logCb)) {
+    if (extraLocalNodes.contains(node) || checkLocal(node, Vocabulary.TYPE_OF, "", logCb)) {
       return;
     }
     assert !node.isEmpty();
@@ -121,16 +135,36 @@ public class ExistenceChecker {
     }
   }
 
-  // Registers the nodes that a CSV row creates, so that references to them from this row or a
-  // later row are not checked against the KG. These include TMCF entities (e.g., a new
-  // AirQualitySite) and the nodes that McfMutator generates from complex values (e.g.,
-  // "[LatLong 12 34]"). Rows are processed in order, so references to nodes that a later row
-  // creates are still checked against the KG.
+  // Registers the nodes that McfMutator generated from complex values (Quantity, QuantityRange
+  // and GeoCoordinates, e.g., "[SquareKilometer 100]" or "[LatLong 12 34]") as existing locally.
   //
-  // A node with only typeOf and dcid is not registered: it just points at an entity that should
-  // already exist (e.g., "typeOf: Country" and "dcid: country/USA"), so references to it are
-  // still checked against the KG.
-  public synchronized void addRowNodes(Mcf.McfGraph graph) {
+  // These nodes are emitted alongside the graph that references them, so references to them
+  // must not be checked against the KG. McfMutator keys such a node by its DCID, which
+  // distinguishes it from other nodes in the graph (e.g., TMCF entities keyed "E:...").
+  public synchronized void addComplexValueNodes(Mcf.McfGraph graph) {
+    for (Map.Entry<String, Mcf.McfGraph.PropertyValues> node : graph.getNodesMap().entrySet()) {
+      String typeOf = McfUtil.getPropVal(node.getValue(), Vocabulary.TYPE_OF);
+      if (!COMPLEX_VALUE_TYPES.contains(typeOf)) {
+        continue;
+      }
+      String dcid = McfUtil.getPropVal(node.getValue(), Vocabulary.DCID);
+      if (dcid.isEmpty() || !dcid.equals(node.getKey())) {
+        continue;
+      }
+      existingNodesOrTriples.add(dcid);
+      missingNodesOrTriples.remove(dcid);
+    }
+  }
+
+  // Returns the DCIDs of entity nodes created by a CSV row so callers can satisfy same-row
+  // references without retaining every row's entities in existingNodesOrTriples across rows or
+  // CSV threads.
+  //
+  // A node with only typeOf and dcid is skipped: it just points at an entity that should already
+  // exist (e.g., "typeOf: Country" and "dcid: country/USA"), so references to it are still checked
+  // against the KG.
+  public static Set<String> extractRowNodeDcids(Mcf.McfGraph graph) {
+    Set<String> dcids = null;
     for (Map.Entry<String, Mcf.McfGraph.PropertyValues> node : graph.getNodesMap().entrySet()) {
       Mcf.McfGraph.PropertyValues pvs = node.getValue();
       // Skip doing anything with StatVarObs, as in addLocalGraph().
@@ -143,9 +177,12 @@ public class ExistenceChecker {
       if (dcid.isEmpty() || !hasPropsBeyondTypeAndDcid(pvs)) {
         continue;
       }
-      existingNodesOrTriples.add(dcid);
-      missingNodesOrTriples.remove(dcid);
+      if (dcids == null) {
+        dcids = new HashSet<>();
+      }
+      dcids.add(dcid);
     }
+    return dcids == null ? Set.of() : dcids;
   }
 
   // Returns true if the node has a property other than typeOf and dcid.

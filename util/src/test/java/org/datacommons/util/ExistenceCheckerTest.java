@@ -1,6 +1,7 @@
 package org.datacommons.util;
 
 import static org.datacommons.util.LogCb.*;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -10,6 +11,7 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.util.Set;
 import org.datacommons.proto.Debug;
 import org.datacommons.proto.Mcf;
 import org.junit.Test;
@@ -31,12 +33,9 @@ public class ExistenceCheckerTest {
           + "area: [SquareKilometer 84360.51958]\n"
           + "startLocation: [LatLong 1 -51]\n"
           + "ageRange: [Years 10 20]\n";
-  private static final String NONEXISTING_COUNTRY = "{\"data\":{\"country/USAA\":{}}}";
   // A row entity with only typeOf and dcid, which points at an entity that should already exist.
   private static final String POINTER_ONLY_COUNTRY =
       "Node: dcid:country/USAA\n" + "typeOf: schema:Country\n";
-  private static final String NONEXISTING_OBS_AND_SITE =
-      "{\"data\":{\"dc/o/obs1\":{},\"site1\":{}}}";
   private static final String OBS_AND_ENTITY_WITHOUT_DCID =
       "Node: dcid:dc/o/obs1\n"
           + "typeOf: dcs:StatVarObservation\n"
@@ -147,7 +146,7 @@ public class ExistenceCheckerTest {
   }
 
   @Test
-  public void testRowNodes() throws IOException, InterruptedException {
+  public void testComplexValueNodes() throws IOException, InterruptedException {
     var mockHttp = Mockito.mock(HttpClient.class);
     var mockResp = Mockito.mock(HttpResponse.class);
     when(mockResp.statusCode()).thenReturn(200);
@@ -167,7 +166,7 @@ public class ExistenceCheckerTest {
             lw,
             /* isBaseDc= */ true,
             /* generateFallbacks= */ false);
-    checker.addRowNodes(graph);
+    checker.addComplexValueNodes(graph);
 
     // References to the generated Quantity, GeoCoordinates and QuantityRange nodes are local
     // hits. No RPCs and no missing references.
@@ -177,18 +176,44 @@ public class ExistenceCheckerTest {
     verify(mockHttp, never()).send(any(), any());
     assertFalse(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
 
-    // The row's own entity has properties other than typeOf and dcid, so it is a local hit too.
+    // Other nodes in the graph are not registered, so they are still checked against the KG.
     checker.submitNodeCheck("droughtEvent1", newLogCb(lw, VREF_KEY, "droughtEvent1"));
-    verify(mockHttp, never()).send(any(), any());
-    assertFalse(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
+    verify(mockHttp, times(1)).send(any(), any());
+    assertTrue(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
   }
 
   @Test
-  public void testRowNodesSkipsPointerOnlyNodes() throws IOException, InterruptedException {
+  public void testExtractRowNodeDcids() {
+    Debug.Log.Builder lb = Debug.Log.newBuilder();
+    LogWrapper lw = new LogWrapper(lb, Path.of("InMemory"));
+    Mcf.McfGraph graph =
+        McfMutator.mutate(
+            TestUtil.graphFromMcf(EVENT_WITH_COMPLEX_VALUES).toBuilder(),
+            lw,
+            /* isBaseDc= */ true,
+            /* generateFallbacks= */ false);
+
+    assertEquals(
+        Set.of(
+            "droughtEvent1",
+            "SquareKilometer84360.51958",
+            "latLong/100000_-5100000",
+            "Years10To20"),
+        ExistenceChecker.extractRowNodeDcids(graph));
+    assertEquals(
+        Set.of(),
+        ExistenceChecker.extractRowNodeDcids(TestUtil.graphFromMcf(POINTER_ONLY_COUNTRY)));
+    assertEquals(
+        Set.of(),
+        ExistenceChecker.extractRowNodeDcids(TestUtil.graphFromMcf(OBS_AND_ENTITY_WITHOUT_DCID)));
+  }
+
+  @Test
+  public void testExtraLocalNodesScopedToCall() throws IOException, InterruptedException {
     var mockHttp = Mockito.mock(HttpClient.class);
     var mockResp = Mockito.mock(HttpResponse.class);
     when(mockResp.statusCode()).thenReturn(200);
-    when(mockResp.body()).thenReturn(NONEXISTING_COUNTRY);
+    when(mockResp.body()).thenReturn(NONEXISTING_EVENT);
     when(mockHttp.send(any(), any())).thenReturn(mockResp);
 
     Debug.Log.Builder lb = Debug.Log.newBuilder();
@@ -196,37 +221,23 @@ public class ExistenceCheckerTest {
     ExistenceChecker.DC_CALL_BATCH_LIMIT = 1;
 
     var checker = new ExistenceChecker(mockHttp, false, lw);
-    checker.addRowNodes(TestUtil.graphFromMcf(POINTER_ONLY_COUNTRY));
+    Set<String> rowNodes = Set.of("droughtEvent1");
 
-    // The node only has typeOf and dcid, so it is not registered. The reference is still checked
-    // against the KG, which reports the typo.
-    checker.submitNodeCheck("country/USAA", newLogCb(lw, VREF_KEY, "observationAbout"));
+    // Passing the row's entity set satisfies the check locally without issuing an RPC.
+    checker.submitNodeCheck("droughtEvent1", rowNodes, newLogCb(lw, VREF_KEY, "row1"));
+    verify(mockHttp, never()).send(any(), any());
+    assertTrue(TestUtil.checkCounter(lw.getLog(), "Existence_NumChecks", 1));
+    assertFalse(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
+
+    // A later check without that set does not see droughtEvent1 in the shared cache.
+    checker.submitNodeCheck("droughtEvent1", newLogCb(lw, VREF_KEY, "row2"));
     verify(mockHttp, times(1)).send(any(), any());
     assertTrue(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
-  }
 
-  @Test
-  public void testRowNodesSkipsObservationsAndNodesWithoutDcid()
-      throws IOException, InterruptedException {
-    var mockHttp = Mockito.mock(HttpClient.class);
-    var mockResp = Mockito.mock(HttpResponse.class);
-    when(mockResp.statusCode()).thenReturn(200);
-    when(mockResp.body()).thenReturn(NONEXISTING_OBS_AND_SITE);
-    when(mockHttp.send(any(), any())).thenReturn(mockResp);
-
-    Debug.Log.Builder lb = Debug.Log.newBuilder();
-    LogWrapper lw = new LogWrapper(lb, Path.of("InMemory"));
-    // Batch both checks into a single RPC.
-    ExistenceChecker.DC_CALL_BATCH_LIMIT = 2;
-
-    var checker = new ExistenceChecker(mockHttp, false, lw);
-    checker.addRowNodes(TestUtil.graphFromMcf(OBS_AND_ENTITY_WITHOUT_DCID));
-
-    // Neither node is registered, so both references are checked against the KG.
-    checker.submitNodeCheck("dc/o/obs1", newLogCb(lw, VREF_KEY, "obs1"));
-    checker.submitNodeCheck("site1", newLogCb(lw, VREF_KEY, "site1"));
+    // Even after a miss is cached, a row that defines droughtEvent1 still passes locally.
+    checker.submitNodeCheck("droughtEvent1", rowNodes, newLogCb(lw, VREF_KEY, "row3"));
     verify(mockHttp, times(1)).send(any(), any());
-    assertTrue(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 2));
+    assertTrue(TestUtil.checkCounter(lw.getLog(), "Existence_MissingReference", 1));
   }
 
   @Test

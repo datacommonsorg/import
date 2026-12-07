@@ -161,7 +161,7 @@ You can also run `dc-import --help` to see a list of flags in your terminal.
 
 Checks DCID references to schema nodes against the KG and locally. If this flag is set, then calls will be made to the Staging API server, and instance MCFs get fully loaded into memory.
 
-Suppose the CSV file has a cell value like `dcid:Count_Person` indicating a reference to a DC entity. This check will ensure that such an entity is defined either in Data Commons KG (in this case [it does](https://datacommons.org/browser/Count_Person)), or in another instance MCF given as an input. References to nodes created by the same CSV row or an earlier row also pass: TMCF entities that have properties other than `typeOf` and `dcid`, and nodes generated from complex values like `[LatLong 12 34]`. Rows are processed in order, so references to nodes created by a later row are still checked. A TMCF entity with only `typeOf` and `dcid` just points at an entity that should already exist, so references to it are still checked.
+Suppose the CSV file has a cell value like `dcid:Count_Person` indicating a reference to a DC entity. This check will ensure that such an entity is defined either in Data Commons KG (in this case [it does](https://datacommons.org/browser/Count_Person)), or in another instance MCF given as an input. References to TMCF entities created in the same CSV row (those with properties other than `typeOf` and `dcid`) and to nodes generated from complex values like `[LatLong 12 34]` also pass. References to TMCF entities defined only in other rows or other CSV files are still checked, as are pointer-only TMCF entities that have only `typeOf` and `dcid`.
 
 Defaults to `true`.
 
