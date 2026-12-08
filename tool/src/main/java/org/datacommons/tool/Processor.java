@@ -333,8 +333,12 @@ public class Processor {
       // The mutator may have generated nodes from complex values (e.g., Quantity). These are
       // emitted with this row, so make them known to the existence checker before checking
       // references to them.
+      Set<String> rowNodes = Set.of();
       if (existenceChecker != null) {
         existenceChecker.addComplexValueNodes(g);
+        // Scope CSV row entities to this row so multi-CSV runs stay deterministic and memory stays
+        // bounded.
+        rowNodes = ExistenceChecker.extractRowNodeDcids(g);
       }
 
       // This will set counters/messages in logCtx.
@@ -345,6 +349,7 @@ public class Processor {
               statVarState,
               args.checkObservationAbout,
               args.allowNonNumericStatVarObservation,
+              rowNodes,
               logCtx);
 
       if (args.resolutionMode != Args.ResolutionMode.NONE) {

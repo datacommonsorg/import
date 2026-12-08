@@ -68,8 +68,15 @@ public class ExistenceChecker {
 
   public synchronized void submitNodeCheck(String node, LogCb logCb)
       throws IOException, InterruptedException {
+    submitNodeCheck(node, Set.of(), logCb);
+  }
+
+  // Like submitNodeCheck(node, logCb), but also treats DCIDs in extraLocalNodes (e.g., entities
+  // created in the same CSV row) as existing without storing them in existingNodesOrTriples.
+  public synchronized void submitNodeCheck(String node, Set<String> extraLocalNodes, LogCb logCb)
+      throws IOException, InterruptedException {
     logCtx.incrementInfoCounterBy("Existence_NumChecks", 1);
-    if (checkLocal(node, Vocabulary.TYPE_OF, "", logCb)) {
+    if (extraLocalNodes.contains(node) || checkLocal(node, Vocabulary.TYPE_OF, "", logCb)) {
       return;
     }
     assert !node.isEmpty();
@@ -147,6 +154,45 @@ public class ExistenceChecker {
       existingNodesOrTriples.add(dcid);
       missingNodesOrTriples.remove(dcid);
     }
+  }
+
+  // Returns the DCIDs of entity nodes created by a CSV row so callers can satisfy same-row
+  // references without retaining every row's entities in existingNodesOrTriples across rows or
+  // CSV threads.
+  //
+  // A node with only typeOf and dcid is skipped: it just points at an entity that should already
+  // exist (e.g., "typeOf: Country" and "dcid: country/USA"), so references to it are still checked
+  // against the KG.
+  public static Set<String> extractRowNodeDcids(Mcf.McfGraph graph) {
+    Set<String> dcids = null;
+    for (Map.Entry<String, Mcf.McfGraph.PropertyValues> node : graph.getNodesMap().entrySet()) {
+      Mcf.McfGraph.PropertyValues pvs = node.getValue();
+      // Skip doing anything with StatVarObs, as in addLocalGraph().
+      String typeOf = McfUtil.getPropVal(pvs, Vocabulary.TYPE_OF);
+      if (typeOf.equals(Vocabulary.STAT_VAR_OBSERVATION_TYPE)
+          || typeOf.equals(Vocabulary.LEGACY_OBSERVATION_TYPE_SUFFIX)) {
+        continue;
+      }
+      String dcid = McfUtil.getPropVal(pvs, Vocabulary.DCID);
+      if (dcid.isEmpty() || !hasPropsBeyondTypeAndDcid(pvs)) {
+        continue;
+      }
+      if (dcids == null) {
+        dcids = new HashSet<>();
+      }
+      dcids.add(dcid);
+    }
+    return dcids == null ? Set.of() : dcids;
+  }
+
+  // Returns true if the node has a property other than typeOf and dcid.
+  private static boolean hasPropsBeyondTypeAndDcid(Mcf.McfGraph.PropertyValues pvs) {
+    for (String prop : pvs.getPvsMap().keySet()) {
+      if (!prop.equals(Vocabulary.TYPE_OF) && !prop.equals(Vocabulary.DCID)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public synchronized void drainRemoteCalls() throws IOException, InterruptedException {

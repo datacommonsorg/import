@@ -53,6 +53,7 @@ public class McfChecker {
   private Set<String> columns; // Relevant only when graph.type() == TEMPLATE_MCF
   boolean nodeFailure = false; // Failure of a specific node being processed.
   private ExistenceChecker existenceChecker;
+  private Set<String> extraLocalNodes;
   private StatVarState svState;
   boolean shouldCheckObservationAbout; // Should check for observationAbout existence on SVObs
   boolean allowNanSVObs;
@@ -67,10 +68,30 @@ public class McfChecker {
       boolean allowNanSVObs,
       LogWrapper logCtx)
       throws IOException, InterruptedException {
+    return check(
+        graph,
+        existenceChecker,
+        svState,
+        shouldCheckObservationAbout,
+        allowNanSVObs,
+        Set.of(),
+        logCtx);
+  }
+
+  public static boolean check(
+      Mcf.McfGraph graph,
+      ExistenceChecker existenceChecker,
+      StatVarState svState,
+      boolean shouldCheckObservationAbout,
+      boolean allowNanSVObs,
+      Set<String> extraLocalNodes,
+      LogWrapper logCtx)
+      throws IOException, InterruptedException {
     return new McfChecker(
             graph,
             null,
             existenceChecker,
+            extraLocalNodes,
             svState,
             shouldCheckObservationAbout,
             allowNanSVObs,
@@ -94,14 +115,16 @@ public class McfChecker {
     Mcf.McfGraph.Builder nodeGraph = Mcf.McfGraph.newBuilder();
     nodeGraph.setType(mcfType);
     nodeGraph.putNodes(nodeId, node);
-    return new McfChecker(nodeGraph.build(), null, null, null, false, true, logCtx).check();
+    return new McfChecker(nodeGraph.build(), null, null, Set.of(), null, false, true, logCtx)
+        .check();
   }
 
   // Used with Template MCF when there are columns from CSV header.
   public static boolean checkTemplate(
       Mcf.McfGraph graph, Set<String> columns, ExistenceChecker existenceChecker, LogWrapper logCtx)
       throws IOException, InterruptedException {
-    return new McfChecker(graph, columns, existenceChecker, null, false, true, logCtx).check();
+    return new McfChecker(graph, columns, existenceChecker, Set.of(), null, false, true, logCtx)
+        .check();
   }
 
   // Version of checkTemplate that allows to specify "allowNanSVObs"
@@ -112,7 +135,8 @@ public class McfChecker {
       LogWrapper logCtx,
       boolean allowNanSVObs)
       throws IOException, InterruptedException {
-    return new McfChecker(graph, columns, existenceChecker, null, false, allowNanSVObs, logCtx)
+    return new McfChecker(
+            graph, columns, existenceChecker, Set.of(), null, false, allowNanSVObs, logCtx)
         .check();
   }
 
@@ -120,6 +144,7 @@ public class McfChecker {
       Mcf.McfGraph graph,
       Set<String> columns,
       ExistenceChecker existenceChecker,
+      Set<String> extraLocalNodes,
       StatVarState svState,
       boolean shouldCheckObservationAbout,
       boolean allowNanSVObs,
@@ -128,9 +153,14 @@ public class McfChecker {
     this.columns = columns;
     this.logCtx = logCtx;
     this.existenceChecker = existenceChecker;
+    this.extraLocalNodes = extraLocalNodes;
     this.svState = svState;
     this.shouldCheckObservationAbout = shouldCheckObservationAbout;
     this.allowNanSVObs = allowNanSVObs;
+  }
+
+  private void submitNodeCheck(String node, LogCb logCb) throws IOException, InterruptedException {
+    existenceChecker.submitNodeCheck(node, extraLocalNodes, logCb);
   }
 
   // Returns true if there was no sanity error found.
@@ -337,7 +367,7 @@ public class McfChecker {
               .setDetail(LogCb.PREF_KEY, Vocabulary.OBSERVATION_ABOUT)
               .setDetail(LogCb.NODE_KEY, observationAbout)
               .setCounterSuffix(Vocabulary.OBSERVATION_ABOUT);
-      existenceChecker.submitNodeCheck(observationAbout, logCb);
+      submitNodeCheck(observationAbout, logCb);
     }
   }
 
@@ -509,7 +539,7 @@ public class McfChecker {
                 .setDetail(LogCb.PREF_KEY, prop)
                 .setDetail(LogCb.NODE_KEY, nodeId)
                 .setCounterSuffix(Vocabulary.PROPERTY_TYPE);
-        existenceChecker.submitNodeCheck(prop, logCb);
+        submitNodeCheck(prop, logCb);
       }
 
       for (Mcf.McfGraph.TypedValue tv : pv.getValue().getTypedValuesList()) {
@@ -559,7 +589,7 @@ public class McfChecker {
             if (prop.equals(Vocabulary.MEASUREMENT_METHOD)) {
               value = value.replace("dcAggregate/", "");
             }
-            existenceChecker.submitNodeCheck(value, logCb);
+            submitNodeCheck(value, logCb);
           }
         }
       }
