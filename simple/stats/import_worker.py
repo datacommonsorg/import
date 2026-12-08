@@ -61,6 +61,7 @@ class WorkerArgs:
   import_names: list[str]
   config: ImportConfig
   jsonld_dir_name: str
+  dry_run: bool
   # The local dir where workers save observation ids for the coordinator.
   obs_ids_dir: str
 
@@ -103,6 +104,7 @@ def run_import_task(task: ImportTask, args: WorkerArgs) -> ImportProcResult:
       args.import_names,
       config,
       jsonld_dir_name=args.jsonld_dir_name,
+      dry_run=args.dry_run,
       shard_tag=part_shard_tag(task.part.index) if task.part else "")
   importer = create_importer_for_file(config, input_file, graph_writer, nodes,
                                       task.part)

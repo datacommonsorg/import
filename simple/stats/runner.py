@@ -107,10 +107,12 @@ class Runner:
     # under the file's folder and provenance.
     self._file_errors: list[tuple[File, FileValidationError]] = []
 
+    # A dry run writes the report and handshake but no JSON-LD: the workflow
+    # stops after preprocessing, so nothing reads it.
+    self.dry_run = os.getenv("INGESTION_MODE") == RunMode.DRY_RUN
     self.summary_generator = SummaryGenerator(
         workflow_execution_id=os.getenv("WORKFLOW_EXECUTION_ID"),
-        mode=(RunMode.DRY_RUN if os.getenv("INGESTION_MODE") == RunMode.DRY_RUN
-              else RunMode.INGEST))
+        mode=RunMode.DRY_RUN if self.dry_run else RunMode.INGEST)
 
   def _load_config(self) -> None:
     """Opens the input dir, and reads and validates the config."""
@@ -272,6 +274,7 @@ class Runner:
         import_names=self.import_names,
         config_model=self.config.model,
         jsonld_dir_name=self.graph_writer.jsonld_dir.name(),
+        dry_run=self.dry_run,
         merge_file=self._merge_file_results,
         discard_part_outputs=self._discard_part_outputs,
     )
@@ -333,8 +336,10 @@ class Runner:
                                      byType=dict(counts.nodes_by_type))))
 
   def _run_imports_and_export_jsonld(self):
-    self.graph_writer = JsonLdStreamWriter(self.output_dir, self.import_names,
-                                           self.config)
+    self.graph_writer = JsonLdStreamWriter(self.output_dir,
+                                           self.import_names,
+                                           self.config,
+                                           dry_run=self.dry_run)
 
     # Run data imports (CSV and MCF)
     self._run_all_data_imports()

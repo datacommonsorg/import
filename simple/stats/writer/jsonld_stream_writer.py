@@ -57,7 +57,8 @@ class JsonLdStreamWriter(GraphWriter):
                import_names: list[str],
                config: Config,
                jsonld_dir_name: Optional[str] = None,
-               shard_tag: str = "") -> None:
+               shard_tag: str = "",
+               dry_run: bool = False) -> None:
     """
     Args:
       jsonld_dir_name: For a worker's writer, the run folder that the
@@ -65,6 +66,8 @@ class JsonLdStreamWriter(GraphWriter):
       shard_tag: Added to the names of shards written for a part of a split
         file, e.g. "p001" in "observation-data-p001-00000.jsonld" or
         "node-nodes-p001-00000-<uuid>.jsonld".
+      dry_run: Whether the run is a dry run, which builds shards but doesn't
+        write them (see ShardSink).
     """
     self.config = config
 
@@ -86,7 +89,7 @@ class JsonLdStreamWriter(GraphWriter):
     self.shard_tag = shard_tag
     self.node_shard_index = 0
     self.ns_map = {"dcid": DCID_URL}
-    self._sink = ShardSink(self.jsonld_dir)
+    self._sink = ShardSink(self.jsonld_dir, dry_run=dry_run)
     # Triples of no import (e.g. the root StatVarGroups), written to the folder
     # of _global_triples_import at commit_and_close.
     self._global_triples: list[Triple] = []

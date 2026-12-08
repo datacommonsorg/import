@@ -101,9 +101,12 @@ class RunResult:
 
 def run_preprocessor(input_dir: str,
                      mode: Mode | str = DEFAULT_MODE,
-                     runner_kwargs: dict | None = None) -> RunResult:
+                     runner_kwargs: dict | None = None,
+                     env: dict[str, str] = {}) -> RunResult:
   """
   Runs Runner on a copy of input_dir and returns its canonical output.
+
+  `env` adds environment variables for the run, e.g. INGESTION_MODE.
 
   The run's work directory is deleted afterwards, unless the
   TESTSUITE_KEEP_WORK_DIRS environment variable is set.
@@ -112,7 +115,7 @@ def run_preprocessor(input_dir: str,
     mode = MODES[mode]
   work = tempfile.mkdtemp(prefix=f"testsuite-{mode.name}-")
   try:
-    return RunResult(output=_run_in(work, input_dir, mode, runner_kwargs))
+    return RunResult(output=_run_in(work, input_dir, mode, runner_kwargs, env))
   finally:
     if not os.environ.get(_KEEP_WORK_DIRS_ENV):
       shutil.rmtree(work, ignore_errors=True)
@@ -137,8 +140,8 @@ class _Paths:
     return f"{self.gcs_root}/temp"
 
 
-def _run_in(work: str, input_dir: str, mode: Mode,
-            runner_kwargs: dict | None) -> dict:
+def _run_in(work: str, input_dir: str, mode: Mode, runner_kwargs: dict | None,
+            env: dict[str, str]) -> dict:
   """Stages input_dir under work, runs Runner and reads its output back."""
   gcs_root = fake_gcs.new_prefix()
   local_out = os.path.join(work, "output")
@@ -146,7 +149,7 @@ def _run_in(work: str, input_dir: str, mode: Mode,
       work, "input"))
   paths = _Paths(local_out, gcs_root, input_path)
   _stage_input(input_dir, paths, mode)
-  error = _run_runner(paths, mode, runner_kwargs)
+  error = _run_runner(paths, mode, runner_kwargs, env)
   return _read_output(paths, error)
 
 
@@ -174,8 +177,8 @@ def _check_workers_inherit_patches() -> None:
         f" '{method}'. See testsuite/README.md.")
 
 
-def _run_runner(paths: _Paths, mode: Mode,
-                runner_kwargs: dict | None) -> dict | None:
+def _run_runner(paths: _Paths, mode: Mode, runner_kwargs: dict | None,
+                extra_env: dict[str, str]) -> dict | None:
   """
   Runs Runner; returns the exception it raised, as a dict, or None.
   """
@@ -184,6 +187,7 @@ def _run_runner(paths: _Paths, mode: Mode,
       "WORKFLOW_EXECUTION_ID": WORKFLOW_ID,
       "TEMP_LOCATION": paths.temp,
       **fake_gcs.env(),
+      **extra_env,
   }
   with mock.patch.dict(os.environ, env), \
        mode.patches():
