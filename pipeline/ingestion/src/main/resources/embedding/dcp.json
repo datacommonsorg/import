@@ -29,6 +29,28 @@
         ]
       },
       "node_filter_type": "ENTITY_TYPES"
+    },
+    {
+      "embedding_label": "entity_embedding",
+      "model_name": "NodeEmbeddingModel",
+      "model_endpoint": "text-embedding-005",
+      "task_type": "RETRIEVAL_QUERY",
+      "node_types": {},
+      "excluded_node_types": [
+        "Quantity",
+        "Observation",
+        "StatVarGroup",
+        "StatisticalVariable",
+        "Property",
+        "StatVarGroupSpec",
+        "Class",
+        "Topic",
+        "Provenance",
+        "Dataset",
+        "QuantityRange",
+        "UnitOfMeasure"
+      ],
+      "node_filter_type": "NO_FILTER"
     }
   ]
 }
