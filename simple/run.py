@@ -21,7 +21,8 @@ import sys
 def _strip_legacy_shell_args(args: Sequence[str]) -> list[str]:
   """Strips legacy 'bash ./run.sh' prefix passed by older DCP workflow specs."""
   arg_list = list(args)
-  if len(arg_list) >= 2 and arg_list[0] in ("bash", "/bin/bash") and arg_list[1] in ("./run.sh", "run.sh"):
+  if len(arg_list) >= 2 and arg_list[0] in (
+      "bash", "/bin/bash") and arg_list[1] in ("./run.sh", "run.sh"):
     return arg_list[2:]
   return arg_list
 

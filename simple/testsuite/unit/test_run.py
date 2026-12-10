@@ -55,8 +55,7 @@ def test_missing_output_dir_exits(monkeypatch, capsys):
     ],
 )
 def test_invokes_stats_main_and_strips_legacy_shell_args(
-    monkeypatch, capsys, cli_args
-):
+    monkeypatch, capsys, cli_args):
   monkeypatch.setenv("INPUT_DIR", "gs://bucket/in")
   monkeypatch.setenv("OUTPUT_DIR", "gs://bucket/out")
 
