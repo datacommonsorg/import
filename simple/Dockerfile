@@ -13,14 +13,16 @@
 # limitations under the License.
 
 # #### Python runtime. ####
-FROM python:3.11.18-slim AS runner
+FROM python:3.11-slim-trixie AS runner
 
 ARG ENV
 ENV ENV=${ENV}
 
 WORKDIR /workspace
 
-# Apply security patches for OS base packages (OpenSSL, Perl, glibc, pcre2, etc.)
+# Apply security patches for OS base packages (OpenSSL, Perl, glibc, pcre2, etc.).
+# Pass --build-arg OS_PATCH_DATE=YYYY-MM-DD in CI to avoid reusing stale apt layers.
+ARG OS_PATCH_DATE=""
 RUN apt-get update && apt-get upgrade -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
