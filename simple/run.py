@@ -22,7 +22,13 @@ from stats import main as stats_main
 
 
 def _strip_legacy_shell_args(args: Sequence[str]) -> list[str]:
-  """Strips legacy 'bash ./run.sh' prefix passed by older DCP workflow specs."""
+  """Strips legacy 'bash ./run.sh' prefix passed by DCP workflow specs.
+
+  Existing DCP deployments pass `["bash", "./run.sh", "--imports=..."]` as
+  Cloud Batch `container.commands`. Stripping this prefix keeps them working
+  without a workflow redeploy and avoids leaking stray positional args into
+  `stats.main`. Remove once `workflow.yaml` passes flags directly.
+  """
   arg_list = list(args)
   if len(arg_list) >= 2 and arg_list[0] in (
       "bash", "/bin/bash") and arg_list[1] in ("./run.sh", "run.sh"):
