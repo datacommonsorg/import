@@ -13,11 +13,20 @@
 # limitations under the License.
 """Container entrypoint for the simple stats importer (preprocessor)."""
 
+from collections.abc import Sequence
 import os
 import sys
 
 
-def main() -> None:
+def _strip_legacy_shell_args(args: Sequence[str]) -> list[str]:
+  """Strips legacy 'bash ./run.sh' prefix passed by older DCP workflow specs."""
+  arg_list = list(args)
+  if len(arg_list) >= 2 and arg_list[0] in ("bash", "/bin/bash") and arg_list[1] in ("./run.sh", "run.sh"):
+    return arg_list[2:]
+  return arg_list
+
+
+def main(cli_args: Sequence[str] | None = None) -> None:
   input_dir = os.environ.get("INPUT_DIR", "")
   if not input_dir:
     print("INPUT_DIR not specified.", flush=True)
@@ -35,9 +44,10 @@ def main() -> None:
   dc_output_dir = f"{output_dir}/datacommons"
 
   simple_dir = os.path.join(workspace_dir, "import", "simple")
-  os.chdir(simple_dir)
-  if simple_dir not in sys.path:
-    sys.path.insert(0, simple_dir)
+  if os.path.isdir(simple_dir):
+    os.chdir(simple_dir)
+    if simple_dir not in sys.path:
+      sys.path.insert(0, simple_dir)
 
   from absl import app
   from stats import main as stats_main
@@ -46,11 +56,13 @@ def main() -> None:
     stats_main.main(argv)
     print("Data loading complete.", flush=True)
 
+  raw_args = sys.argv[1:] if cli_args is None else cli_args
+  passthrough_args = _strip_legacy_shell_args(raw_args)
   argv = [
       "stats.main",
       f"--input_dir={input_dir}",
       f"--output_dir={dc_output_dir}",
-      *sys.argv[1:],
+      *passthrough_args,
   ]
   app.run(_run_stats, argv=argv)
 
