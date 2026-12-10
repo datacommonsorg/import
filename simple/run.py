@@ -17,6 +17,9 @@ from collections.abc import Sequence
 import os
 import sys
 
+from absl import app
+from stats import main as stats_main
+
 
 def _strip_legacy_shell_args(args: Sequence[str]) -> list[str]:
   """Strips legacy 'bash ./run.sh' prefix passed by older DCP workflow specs."""
@@ -47,11 +50,6 @@ def main(cli_args: Sequence[str] | None = None) -> None:
   simple_dir = os.path.join(workspace_dir, "import", "simple")
   if os.path.isdir(simple_dir):
     os.chdir(simple_dir)
-    if simple_dir not in sys.path:
-      sys.path.insert(0, simple_dir)
-
-  from absl import app
-  from stats import main as stats_main
 
   def _run_stats(argv):
     stats_main.main(argv)
