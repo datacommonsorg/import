@@ -46,5 +46,11 @@ RUN uv sync --frozen --no-dev
 # Place the virtual environment's bin directory on the PATH
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Run as a non-root user
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser && \
+    chown -R appuser:appuser /app
+USER 10001:10001
+
 # Run the FastAPI service with Uvicorn
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
