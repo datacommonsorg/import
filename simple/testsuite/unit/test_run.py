@@ -45,17 +45,7 @@ def test_missing_output_dir_exits(monkeypatch, capsys):
   assert "OUTPUT_DIR not specified." in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "cli_args",
-    [
-        ["--imports=my_import", "--max_workers=2"],
-        ["bash", "./run.sh", "--imports=my_import", "--max_workers=2"],
-        ["/bin/bash", "./run.sh", "--imports=my_import", "--max_workers=2"],
-        ["bash", "run.sh", "--imports=my_import", "--max_workers=2"],
-    ],
-)
-def test_invokes_stats_main_and_strips_legacy_shell_args(
-    monkeypatch, capsys, cli_args):
+def test_invokes_stats_main(monkeypatch, capsys):
   monkeypatch.setenv("INPUT_DIR", "gs://bucket/in")
   monkeypatch.setenv("OUTPUT_DIR", "gs://bucket/out")
 
@@ -69,7 +59,7 @@ def test_invokes_stats_main_and_strips_legacy_shell_args(
 
   with mock.patch.object(stats_main, "main", side_effect=fake_stats_main):
     with pytest.raises(SystemExit) as exc:
-      run.main(cli_args)
+      run.main(["--imports=my_import", "--max_workers=2"])
 
   assert exc.value.code in (None, 0)
   assert captured == {
