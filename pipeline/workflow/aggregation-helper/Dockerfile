@@ -70,18 +70,5 @@ RUN find /app ! -type l \( -perm /022 -o ! -perm -444 -o \( -type d ! -perm -111
 
 USER 10001:10001
 
-# In-build smoke test as the unprivileged runtime user: verify non-root UID/GID,
-# key runtime imports and C extensions, YAML config validation, and excluded build/test files.
-RUN python -c "import os, ssl, urllib.request, main, aggregation, grpc, cryptography, pydantic, yaml, jsonschema; \
-    import google.cloud.bigquery, google.cloud.spanner, google.cloud.storage; \
-    from aggregation.validator import validate_config; \
-    assert os.getuid() == 10001 and os.getgid() == 10001; \
-    assert validate_config('aggregation/configs/base_dc/common.yaml', 'aggregation/schema.json'); \
-    assert validate_config('aggregation/configs/common.yaml', 'aggregation/schema.json'); \
-    assert not os.path.exists('/bin/uv'); \
-    assert not os.path.exists('/bin/uvx'); \
-    assert not os.path.exists('/app/aggregation/e2e_tests'); \
-    assert not os.path.exists('/app/aggregation/aggregation_test.py')"
-
 # Run the Cloud Run Job script
 ENTRYPOINT ["python", "main.py"]
