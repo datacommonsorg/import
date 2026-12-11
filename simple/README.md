@@ -89,7 +89,7 @@ If `project-id` is omitted, it defaults to `datcom-ci` (`gcr.io/datcom-ci/dataco
 
 ### Local Docker Build & Run
 
-The container's `run.sh` entrypoint requires `INPUT_DIR` and `OUTPUT_DIR`, and writes results under `$OUTPUT_DIR/datacommons/`. From the repo root:
+The container's `run.py` entrypoint requires `INPUT_DIR` and `OUTPUT_DIR`, and writes results under `$OUTPUT_DIR/datacommons/`. From the repo root:
 
 ```shell
 # 1. Build the image locally.
