@@ -1,7 +1,17 @@
 .venv
 __pycache__
+**/__pycache__
 *.pyc
+**/*.pyc
 .pytest_cache
 .coverage
 .git
 .gitignore
+*_test.py
+**/*_test.py
+aggregation/e2e_tests/
+*.md
+**/*.md
+Dockerfile
+cloudbuild.yaml
+.dockerignore
