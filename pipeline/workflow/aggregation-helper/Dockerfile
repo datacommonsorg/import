@@ -45,11 +45,5 @@ RUN uv sync --locked --no-dev
 # Place the virtual environment's bin directory on the PATH
 ENV PATH="/app/.venv/bin:$PATH"
 
-# Run as a non-root user
-RUN groupadd --gid 10001 appuser && \
-    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser && \
-    chown -R appuser:appuser /app
-USER 10001:10001
-
 # Run the Cloud Run Job script
 ENTRYPOINT ["python", "main.py"]
