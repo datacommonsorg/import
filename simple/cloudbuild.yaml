@@ -38,6 +38,7 @@ steps:
         DOCKER_BUILDKIT=1 docker build --pull -f Dockerfile \
           --cache-from gcr.io/datcom-ci/datacommons-data:latest \
           --build-arg BUILDKIT_INLINE_CACHE=1 \
+          --build-arg OS_PATCH_DATE=$(date -u +%Y-%m-%d) \
           --tag gcr.io/${_PROJECT_ID}/datacommons-data:${_TAG} \
           --tag gcr.io/${_PROJECT_ID}/datacommons-data:${_VERSION} \
           .
