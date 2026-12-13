@@ -15,6 +15,7 @@ import com.google.gson.Gson;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.options.ValueProvider;
@@ -136,16 +137,22 @@ public class SpannerClient implements Serializable {
   }
 
   public SpannerIO.Read getReadTransform() {
-    SpannerIO.Read read =
-        SpannerIO.read()
+    return getReadTransform(/* useDataBoost= */ false);
+  }
+
+  public SpannerIO.Read getReadTransform(boolean useDataBoost) {
+    SpannerConfig config =
+        SpannerConfig.create()
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(spannerDatabaseId)
-            .withLowPriority();
+            .withRpcPriority(RpcPriority.LOW);
     if (emulatorHost != null && !emulatorHost.trim().isEmpty()) {
-      read = read.withEmulatorHost(emulatorHost.trim());
+      config = config.withEmulatorHost(ValueProvider.StaticValueProvider.of(emulatorHost.trim()));
+    } else if (useDataBoost) {
+      config = config.withDataBoostEnabled(ValueProvider.StaticValueProvider.of(true));
     }
-    return read;
+    return SpannerIO.read().withSpannerConfig(config);
   }
 
   public Spanner createSpanner() {
