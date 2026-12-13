@@ -49,7 +49,7 @@ public class SpannerClient implements Serializable {
   public static final int MAX_SPANNER_COLUMN_SIZE = 10 * 1024 * 1024;
   private static final int SPANNER_MAX_NUM_ROWS = 500;
   private static final int SPANNER_MAX_NUM_MUTATIONS = 2500;
-  private static final int SPANNER_GROUPING_FACTOR = 5000;
+  private static final int SPANNER_GROUPING_FACTOR = 1500;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).
