@@ -22,6 +22,7 @@ import org.datacommons.ingestion.data.Observation;
 import org.datacommons.ingestion.data.ProvenanceUtils;
 import org.datacommons.ingestion.data.TimeSeries;
 import org.datacommons.ingestion.pipeline.incremental.IncrementalEdgeDiff;
+import org.datacommons.ingestion.pipeline.incremental.IncrementalNodeDiff;
 import org.datacommons.ingestion.pipeline.incremental.IncrementalTimeSeriesDiff;
 import org.datacommons.ingestion.spanner.SpannerClient;
 import org.datacommons.ingestion.util.GraphReader;
@@ -288,12 +289,6 @@ public class GraphIngestionPipeline {
         GraphReader.extractNodeSubGraphsFromGraph(
             importName, transformedGraph, provenance, nodeInvalidTypeCounter);
 
-    // Extract node and edge mutations from nodeSubGraphs
-    PCollection<Mutation> nodeMutations =
-        GraphReader.nodesToMutations(importName, nodeSubGraphs, spannerClient, nodeCounter);
-    PCollection<Mutation> edgeMutations =
-        GraphReader.edgesToMutations(importName, nodeSubGraphs, spannerClient, edgeCounter);
-
     PCollection<TimeSeries> uniqueSeries =
         GraphReader.extractUniqueSeries(observationNodes, importName, isBaseDc, timeSeriesCounter);
     PCollection<Observation> obsDataPoints =
@@ -301,8 +296,8 @@ public class GraphIngestionPipeline {
 
     if (incrementalWrite) {
       SpannerWriteResult writtenNodes =
-          spannerClient.writeMutations(
-              pipeline, "WriteNodesToSpanner-" + importName, nodeMutations);
+          IncrementalNodeDiff.apply(
+              pipeline, spannerClient, importName, nodeSubGraphs, useDataBoost);
       IncrementalEdgeDiff.apply(
           pipeline,
           spannerClient,
@@ -320,6 +315,11 @@ public class GraphIngestionPipeline {
           obsDataPoints,
           useDataBoost);
     } else {
+      // Extract node and edge mutations from nodeSubGraphs
+      PCollection<Mutation> nodeMutations =
+          GraphReader.nodesToMutations(importName, nodeSubGraphs, spannerClient, nodeCounter);
+      PCollection<Mutation> edgeMutations =
+          GraphReader.edgesToMutations(importName, nodeSubGraphs, spannerClient, edgeCounter);
       writeToSpanner(
           pipeline,
           spannerClient,

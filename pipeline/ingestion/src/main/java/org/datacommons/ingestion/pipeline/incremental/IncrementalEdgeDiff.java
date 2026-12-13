@@ -23,6 +23,7 @@ import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
@@ -105,10 +106,14 @@ public final class IncrementalEdgeDiff {
 
     PCollection<Mutation> writes =
         diff.get(WRITE_EDGE_TAG)
-            .apply("IncrementalEdgesWaitOnNodes-" + importName, Wait.on(writtenNodesWait));
+            .apply("IncrementalEdgesWaitOnNodes-" + importName, Wait.on(writtenNodesWait))
+            .apply("ReshuffleEdgeWrites-" + importName, Reshuffle.viaRandomKey());
     spannerClient.writeMutations(pipeline, "WriteIncrementalEdges-" + importName, writes);
-    spannerClient.writeMutations(
-        pipeline, "DeleteIncrementalEdges-" + importName, diff.get(DELETE_EDGE_TAG));
+
+    PCollection<Mutation> deletes =
+        diff.get(DELETE_EDGE_TAG)
+            .apply("ReshuffleEdgeDeletes-" + importName, Reshuffle.viaRandomKey());
+    spannerClient.writeMutations(pipeline, "DeleteIncrementalEdges-" + importName, deletes);
   }
 
   /** Package-private for unit testing without Spanner I/O. */

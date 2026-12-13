@@ -15,6 +15,7 @@ import com.google.gson.Gson;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
@@ -97,6 +98,11 @@ public class SpannerClient implements Serializable {
   public SpannerWriteResult writeMutations(
       Pipeline pipeline, String name, PCollection<Mutation> mutations) {
     return mutations.apply(name, getWriteTransform());
+  }
+
+  public SpannerWriteResult writeMutationGroups(
+      Pipeline pipeline, String name, PCollection<MutationGroup> mutationGroups) {
+    return mutationGroups.apply(name, getWriteTransform().grouped());
   }
 
   public PCollection<Void> deleteDataForImport(

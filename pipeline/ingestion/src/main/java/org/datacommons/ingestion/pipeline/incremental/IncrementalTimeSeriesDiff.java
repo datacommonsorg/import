@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
@@ -37,6 +38,7 @@ import org.apache.beam.sdk.transforms.BatchElements;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.ParDo;
+import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
@@ -59,21 +61,27 @@ import org.datacommons.ingestion.spanner.model.TimeSeriesRecord;
  * Dataflow-backed incremental diff for {@code TimeSeries} + {@code Observation} using a Spanner
  * Data Boost covering-index read on {@code TimeSeriesByProvenanceWithHash}.
  *
- * <p>Implements the 5-case reconciliation:
+ * <p>Implements the 5-case reconciliation using co-located parent+child {@link MutationGroup}s so
+ * {@code TimeSeries} and interleaved {@code Observation} rows commit atomically in a single Spanner
+ * transaction without a pipeline-wide {@code Wait.on} barrier:
  *
  * <ol>
  *   <li>Unchanged ({@code newHash == oldHash}): 0 reads, 0 writes.
  *   <li>Append-only ({@code newMaxDate > oldMaxDate} and prefix hash matches {@code oldHash}): 0
- *       Observation reads, writes only tail observations + updates {@code TimeSeries} hash.
+ *       Observation reads, writes {@code [tsUpdate, tailObs...]} in one {@code MutationGroup}.
  *   <li>Revised / backfill: batched {@code KeyRange.prefix} read on {@code Observation}, diffs
- *       dates, writes only changed/added dates and deletes removed dates.
- *   <li>New series: writes {@code TimeSeries} + all {@code Observation}s.
+ *       dates, writes {@code [tsUpdate, obsUpserts..., obsDeletes...]} in one {@code
+ *       MutationGroup}.
+ *   <li>New series: writes {@code [tsInsert, allObs...]} in one {@code MutationGroup} (if a single
+ *       new series exceeds {@link #MAX_OBS_PER_MUTATION_GROUP}, overflow chunks wait on the main
+ *       write so the parent row is guaranteed committed first).
  *   <li>Deleted series: deletes {@code TimeSeries} by PK ({@code ON DELETE CASCADE} drops child
  *       {@code Observation}s).
  * </ol>
  */
 public final class IncrementalTimeSeriesDiff {
   private static final int REVISED_OBS_READ_BATCH_SIZE = 200;
+  static final int MAX_OBS_PER_MUTATION_GROUP = 500;
 
   private static final TupleTag<TimeSeries> SERIES_INPUT_TAG = new TupleTag<TimeSeries>() {};
   private static final TupleTag<Observation> OBS_INPUT_TAG = new TupleTag<Observation>() {};
@@ -83,10 +91,9 @@ public final class IncrementalTimeSeriesDiff {
   private static final TupleTag<ExistingTimeSeriesMeta> OLD_META_TAG =
       new TupleTag<ExistingTimeSeriesMeta>() {};
 
-  public static final TupleTag<Mutation> TS_WRITE_TAG = new TupleTag<Mutation>() {};
-  public static final TupleTag<Mutation> TS_DELETE_TAG = new TupleTag<Mutation>() {};
-  public static final TupleTag<Mutation> OBS_WRITE_TAG = new TupleTag<Mutation>() {};
-  public static final TupleTag<Mutation> OBS_DELETE_TAG = new TupleTag<Mutation>() {};
+  public static final TupleTag<MutationGroup> MUTATION_GROUP_TAG =
+      new TupleTag<MutationGroup>() {};
+  public static final TupleTag<MutationGroup> OVERFLOW_OBS_TAG = new TupleTag<MutationGroup>() {};
   public static final TupleTag<NewTimeSeriesBundle> REVISED_SERIES_TAG =
       new TupleTag<NewTimeSeriesBundle>() {};
 
@@ -167,7 +174,7 @@ public final class IncrementalTimeSeriesDiff {
                 }));
   }
 
-  /** Attaches the full Data Boost read, 5-case diff, and ordered Spanner writes for an import. */
+  /** Attaches the full Data Boost read, 5-case diff, and unified Spanner MutationGroup writes. */
   public static void apply(
       Pipeline pipeline,
       SpannerClient spannerClient,
@@ -227,46 +234,41 @@ public final class IncrementalTimeSeriesDiff {
 
     PCollectionTuple classified = classifySeries(importName, spannerClient, newBundles, oldMeta);
 
-    // Case 3: batched keyed prefix read on Observation + per-date diff
+    // Case 3: batched keyed prefix read on Observation + per-date diff -> co-located MutationGroups
     BatchElements.BatchConfig batchConfig =
         BatchElements.BatchConfig.builder()
             .withMinBatchSize(1)
             .withMaxBatchSize(REVISED_OBS_READ_BATCH_SIZE)
             .build();
-    PCollectionTuple revisedDiff =
+    PCollection<MutationGroup> revisedMutationGroups =
         classified
             .get(REVISED_SERIES_TAG)
             .apply("BatchRevisedSeries-" + importName, BatchElements.withConfig(batchConfig))
             .apply(
                 "DiffRevisedObservations-" + importName,
-                ParDo.of(new DiffRevisedSeriesFn(importName, spannerClient))
-                    .withOutputTags(
-                        TS_WRITE_TAG, TupleTagList.of(OBS_WRITE_TAG).and(OBS_DELETE_TAG)));
+                ParDo.of(new DiffRevisedSeriesFn(importName, spannerClient)));
 
-    PCollection<Mutation> allTsWrites =
-        PCollectionList.of(classified.get(TS_WRITE_TAG))
-            .and(revisedDiff.get(TS_WRITE_TAG))
-            .apply("FlattenTsWrites-" + importName, Flatten.pCollections());
-    PCollection<Mutation> allObsWrites =
-        PCollectionList.of(classified.get(OBS_WRITE_TAG))
-            .and(revisedDiff.get(OBS_WRITE_TAG))
-            .apply("FlattenObsWrites-" + importName, Flatten.pCollections());
+    // Unified MutationGroup stream for NEW, APPEND_ONLY, REVISED, and DELETED series.
+    // Reshuffle breaks fusion between CoGroupByKey and SpannerIO's GatherSortCreateBatches
+    // so writes dynamically load-balance across all workers without bundle stragglers.
+    PCollection<MutationGroup> allMutationGroups =
+        PCollectionList.of(classified.get(MUTATION_GROUP_TAG))
+            .and(revisedMutationGroups)
+            .apply("FlattenTimeSeriesMutationGroups-" + importName, Flatten.pCollections())
+            .apply("ReshuffleTimeSeriesWrites-" + importName, Reshuffle.viaRandomKey());
 
-    // Write TimeSeries first, then interleaved Observations
-    SpannerWriteResult writtenTs =
-        spannerClient.writeMutations(
-            pipeline, "WriteIncrementalTimeSeries-" + importName, allTsWrites);
-    PCollection<Mutation> waitingObsWrites =
-        allObsWrites.apply(
-            "IncrementalObsWaitOnTs-" + importName, Wait.on(writtenTs.getOutput()));
-    spannerClient.writeMutations(
-        pipeline, "WriteIncrementalObservations-" + importName, waitingObsWrites);
+    SpannerWriteResult writtenAll =
+        spannerClient.writeMutationGroups(
+            pipeline, "WriteIncrementalTimeSeries-" + importName, allMutationGroups);
 
-    // Deletes operate on disjoint series/dates and run in parallel
-    spannerClient.writeMutations(
-        pipeline, "DeleteIncrementalTimeSeries-" + importName, classified.get(TS_DELETE_TAG));
-    spannerClient.writeMutations(
-        pipeline, "DeleteIncrementalObservations-" + importName, revisedDiff.get(OBS_DELETE_TAG));
+    // Rare overflow path: only populated if a single brand-new series has > 500 observations.
+    PCollection<MutationGroup> overflowObsGroups =
+        classified
+            .get(OVERFLOW_OBS_TAG)
+            .apply("OverflowObsWaitOnTs-" + importName, Wait.on(writtenAll.getOutput()))
+            .apply("ReshuffleOverflowObsWrites-" + importName, Reshuffle.viaRandomKey());
+    spannerClient.writeMutationGroups(
+        pipeline, "WriteOverflowObservations-" + importName, overflowObsGroups);
   }
 
   /** Package-private for unit testing the 5-case classifier without Spanner I/O. */
@@ -282,8 +284,8 @@ public final class IncrementalTimeSeriesDiff {
             "ClassifyTimeSeries-" + importName,
             ParDo.of(new ClassifyTimeSeriesFn(importName, spannerClient))
                 .withOutputTags(
-                    TS_WRITE_TAG,
-                    TupleTagList.of(TS_DELETE_TAG).and(OBS_WRITE_TAG).and(REVISED_SERIES_TAG)));
+                    MUTATION_GROUP_TAG,
+                    TupleTagList.of(OVERFLOW_OBS_TAG).and(REVISED_SERIES_TAG)));
   }
 
   static Mutation buildObsMutation(
@@ -298,8 +300,70 @@ public final class IncrementalTimeSeriesDiff {
         .toMutation(obsTable);
   }
 
+  /**
+   * Builds co-located {@link MutationGroup}(s) for a revised/backfill series whose parent {@code
+   * TimeSeries} already exists in Spanner. Package-private for unit testing.
+   */
+  static List<MutationGroup> buildRevisedMutationGroups(
+      String tsTable,
+      String obsTable,
+      NewTimeSeriesBundle bundle,
+      Map<String, String> oldDates,
+      Counter obsWrittenCounter,
+      Counter obsDeletedCounter) {
+    TimeSeriesRecord rec = bundle.getRecord();
+    Mutation tsMutation =
+        rec.toMutationWithHash(tsTable, bundle.getContentHash(), bundle.getMaxDate());
+
+    List<Mutation> obsMutations = new ArrayList<>();
+    Map<String, String> newDates = new HashMap<>();
+    for (DateValue dv : bundle.getSortedObservations()) {
+      newDates.put(dv.getDate(), dv.getValue());
+      String prev = oldDates.get(dv.getDate());
+      if (prev == null || !prev.equals(dv.getValue())) {
+        if (obsWrittenCounter != null) {
+          obsWrittenCounter.inc();
+        }
+        obsMutations.add(buildObsMutation(obsTable, rec, bundle.getEntity1(), dv));
+      }
+    }
+    for (String oldDate : oldDates.keySet()) {
+      if (!newDates.containsKey(oldDate)) {
+        if (obsDeletedCounter != null) {
+          obsDeletedCounter.inc();
+        }
+        Key obsPk =
+            Key.of(
+                rec.variableMeasured(),
+                bundle.getEntity1(),
+                rec.extraEntitiesId(),
+                rec.facetId(),
+                oldDate);
+        obsMutations.add(Mutation.delete(obsTable, obsPk));
+      }
+    }
+
+    List<MutationGroup> groups = new ArrayList<>();
+    if (obsMutations.isEmpty()) {
+      groups.add(MutationGroup.create(tsMutation));
+    } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
+      groups.add(MutationGroup.create(tsMutation, obsMutations));
+    } else {
+      groups.add(
+          MutationGroup.create(tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP)));
+      for (int start = MAX_OBS_PER_MUTATION_GROUP;
+          start < obsMutations.size();
+          start += MAX_OBS_PER_MUTATION_GROUP) {
+        int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
+        groups.add(
+            MutationGroup.create(obsMutations.get(start), obsMutations.subList(start + 1, end)));
+      }
+    }
+    return groups;
+  }
+
   private static final class ClassifyTimeSeriesFn
-      extends DoFn<KV<String, CoGbkResult>, Mutation> {
+      extends DoFn<KV<String, CoGbkResult>, MutationGroup> {
     private final SpannerClient spannerClient;
     private final Counter unchangedCounter;
     private final Counter appendOnlyCounter;
@@ -351,7 +415,7 @@ public final class IncrementalTimeSeriesDiff {
                   existing.getEntity1(),
                   existing.getExtraEntitiesId(),
                   existing.getFacetId());
-          out.get(TS_DELETE_TAG).output(Mutation.delete(tsTable, pk));
+          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(Mutation.delete(tsTable, pk)));
         }
         return;
       }
@@ -359,15 +423,34 @@ public final class IncrementalTimeSeriesDiff {
       TimeSeriesRecord rec = incoming.getRecord();
       List<DateValue> sortedObs = incoming.getSortedObservations();
 
-      // Case 4: Brand-new series
+      // Case 4: Brand-new series — co-locate parent TimeSeries + interleaved Observations
       if (existing == null) {
         newCounter.inc();
-        out.get(TS_WRITE_TAG)
-            .output(rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate()));
+        Mutation tsMutation =
+            rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate());
+        List<Mutation> obsMutations = new ArrayList<>(sortedObs.size());
         for (DateValue dv : sortedObs) {
           obsWrittenCounter.inc();
-          out.get(OBS_WRITE_TAG)
-              .output(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
+          obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
+        }
+        if (obsMutations.isEmpty()) {
+          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation));
+        } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
+          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation, obsMutations));
+        } else {
+          out.get(MUTATION_GROUP_TAG)
+              .output(
+                  MutationGroup.create(
+                      tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP)));
+          for (int start = MAX_OBS_PER_MUTATION_GROUP;
+              start < obsMutations.size();
+              start += MAX_OBS_PER_MUTATION_GROUP) {
+            int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
+            out.get(OVERFLOW_OBS_TAG)
+                .output(
+                    MutationGroup.create(
+                        obsMutations.get(start), obsMutations.subList(start + 1, end)));
+          }
         }
         return;
       }
@@ -379,16 +462,37 @@ public final class IncrementalTimeSeriesDiff {
         return;
       }
 
-      // Case 2: Append-only fast path (zero Observation reads)
+      // Case 2: Append-only fast path (zero Observation reads, parent already exists in Spanner)
       if (TimeSeriesContentHash.isAppendOnlyMatch(
           rec.entities(), rec.facet(), sortedObs, oldHash, existing.getMaxDate())) {
         appendOnlyCounter.inc();
-        out.get(TS_WRITE_TAG)
-            .output(rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate()));
-        for (DateValue dv : TimeSeriesContentHash.tailAfter(sortedObs, existing.getMaxDate())) {
+        Mutation tsMutation =
+            rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate());
+        List<DateValue> tailObs =
+            TimeSeriesContentHash.tailAfter(sortedObs, existing.getMaxDate());
+        List<Mutation> obsMutations = new ArrayList<>(tailObs.size());
+        for (DateValue dv : tailObs) {
           obsWrittenCounter.inc();
-          out.get(OBS_WRITE_TAG)
-              .output(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
+          obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
+        }
+        if (obsMutations.isEmpty()) {
+          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation));
+        } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
+          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation, obsMutations));
+        } else {
+          out.get(MUTATION_GROUP_TAG)
+              .output(
+                  MutationGroup.create(
+                      tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP)));
+          for (int start = MAX_OBS_PER_MUTATION_GROUP;
+              start < obsMutations.size();
+              start += MAX_OBS_PER_MUTATION_GROUP) {
+            int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
+            out.get(MUTATION_GROUP_TAG)
+                .output(
+                    MutationGroup.create(
+                        obsMutations.get(start), obsMutations.subList(start + 1, end)));
+          }
         }
         return;
       }
@@ -401,10 +505,11 @@ public final class IncrementalTimeSeriesDiff {
 
   /**
    * Batches Case 3 (revised/backfill) series, reads their existing {@code Observation} rows via a
-   * single {@link KeySet} prefix read per batch, and emits only changed/added/removed dates.
+   * single {@link KeySet} prefix read per batch, and emits co-located {@link MutationGroup}s with
+   * only changed/added/removed dates.
    */
   private static final class DiffRevisedSeriesFn
-      extends DoFn<List<NewTimeSeriesBundle>, Mutation> {
+      extends DoFn<List<NewTimeSeriesBundle>, MutationGroup> {
     private final SpannerClient spannerClient;
     private final Counter prefixReadBatchesCounter;
     private final Counter obsWrittenCounter;
@@ -438,7 +543,7 @@ public final class IncrementalTimeSeriesDiff {
 
     @ProcessElement
     public void processElement(
-        @Element List<NewTimeSeriesBundle> batch, MultiOutputReceiver out) {
+        @Element List<NewTimeSeriesBundle> batch, OutputReceiver<MutationGroup> out) {
       List<NewTimeSeriesBundle> bundles = new ArrayList<>();
       KeySet.Builder keySetBuilder = KeySet.newBuilder();
       for (NewTimeSeriesBundle b : batch) {
@@ -474,38 +579,18 @@ public final class IncrementalTimeSeriesDiff {
                   rs.getString(ObservationRecord.COL_FACET_ID));
           existingBySeries
               .computeIfAbsent(sk, k -> new HashMap<>())
-              .put(rs.getString(ObservationRecord.COL_DATE), rs.getString(ObservationRecord.COL_VALUE));
+              .put(
+                  rs.getString(ObservationRecord.COL_DATE),
+                  rs.getString(ObservationRecord.COL_VALUE));
         }
       }
 
       for (NewTimeSeriesBundle b : bundles) {
-        TimeSeriesRecord rec = b.getRecord();
-        out.get(TS_WRITE_TAG)
-            .output(rec.toMutationWithHash(tsTable, b.getContentHash(), b.getMaxDate()));
-
-        Map<String, String> oldDates =
-            existingBySeries.getOrDefault(b.compositeKey(), Map.of());
-        Map<String, String> newDates = new HashMap<>();
-        for (DateValue dv : b.getSortedObservations()) {
-          newDates.put(dv.getDate(), dv.getValue());
-          String prev = oldDates.get(dv.getDate());
-          if (prev == null || !prev.equals(dv.getValue())) {
-            obsWrittenCounter.inc();
-            out.get(OBS_WRITE_TAG).output(buildObsMutation(obsTable, rec, b.getEntity1(), dv));
-          }
-        }
-        for (String oldDate : oldDates.keySet()) {
-          if (!newDates.containsKey(oldDate)) {
-            obsDeletedCounter.inc();
-            com.google.cloud.spanner.Key obsPk =
-                com.google.cloud.spanner.Key.of(
-                    rec.variableMeasured(),
-                    b.getEntity1(),
-                    rec.extraEntitiesId(),
-                    rec.facetId(),
-                    oldDate);
-            out.get(OBS_DELETE_TAG).output(Mutation.delete(obsTable, obsPk));
-          }
+        Map<String, String> oldDates = existingBySeries.getOrDefault(b.compositeKey(), Map.of());
+        for (MutationGroup group :
+            buildRevisedMutationGroups(
+                tsTable, obsTable, b, oldDates, obsWrittenCounter, obsDeletedCounter)) {
+          out.output(group);
         }
       }
     }

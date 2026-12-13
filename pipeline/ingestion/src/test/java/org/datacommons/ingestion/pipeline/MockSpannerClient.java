@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
@@ -74,6 +75,24 @@ public class MockSpannerClient extends SpannerClient {
               @ProcessElement
               public void processElement(@Element Mutation m) {
                 CAPTURED_MUTATIONS.add(m);
+              }
+            }));
+    return mockWriteResult;
+  }
+
+  @Override
+  public SpannerWriteResult writeMutationGroups(
+      Pipeline pipeline, String name, PCollection<MutationGroup> mutationGroups) {
+    mutationGroups.apply(
+        "Capture" + name + "MutationGroups",
+        ParDo.of(
+            new DoFn<MutationGroup, Void>() {
+              @ProcessElement
+              public void processElement(@Element MutationGroup group) {
+                CAPTURED_MUTATIONS.add(group.primary());
+                for (Mutation m : group.attached()) {
+                  CAPTURED_MUTATIONS.add(m);
+                }
               }
             }));
     return mockWriteResult;
