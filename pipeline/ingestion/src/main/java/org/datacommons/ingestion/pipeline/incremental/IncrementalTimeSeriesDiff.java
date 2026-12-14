@@ -31,7 +31,6 @@ import java.util.List;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
-import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.BatchElements;
@@ -259,7 +258,7 @@ public final class IncrementalTimeSeriesDiff {
                 "PartitionTimeSeriesWrites-" + importName,
                 SpannerKeyRangePartition.forTimeSeries());
 
-    SpannerWriteResult writtenAll =
+    PCollection<Void> writtenAll =
         spannerClient.writeMutationGroups(
             pipeline, "WriteIncrementalTimeSeries-" + importName, allMutationGroups);
 
@@ -267,7 +266,7 @@ public final class IncrementalTimeSeriesDiff {
     PCollection<MutationGroup> overflowObsGroups =
         classified
             .get(OVERFLOW_OBS_TAG)
-            .apply("OverflowObsWaitOnTs-" + importName, Wait.on(writtenAll.getOutput()))
+            .apply("OverflowObsWaitOnTs-" + importName, Wait.on(writtenAll))
             .apply(
                 "PartitionOverflowObsWrites-" + importName,
                 SpannerKeyRangePartition.forTimeSeries());

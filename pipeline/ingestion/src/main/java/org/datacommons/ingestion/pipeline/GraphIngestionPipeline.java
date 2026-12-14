@@ -65,7 +65,9 @@ public class GraphIngestionPipeline {
         .spannerInstanceId(options.getSpannerInstanceId())
         .spannerDatabaseId(options.getSpannerDatabaseId())
         .numShards(options.getNumShards())
-        .emulatorHost(emulatorHost);
+        .emulatorHost(emulatorHost)
+        .asyncSpannerWrite(options.getAsyncSpannerWrite())
+        .asyncSpannerMaxInFlight(options.getAsyncSpannerMaxInFlight());
   }
 
   public static SpannerClient createSpannerClient(IngestionPipelineOptions options) {
@@ -295,7 +297,7 @@ public class GraphIngestionPipeline {
         GraphReader.extractObservations(observationNodes, importName, isBaseDc, obsCounter);
 
     if (incrementalWrite) {
-      SpannerWriteResult writtenNodes =
+      PCollection<Void> writtenNodes =
           IncrementalNodeDiff.apply(
               pipeline, spannerClient, importName, nodeSubGraphs, useDataBoost);
       IncrementalEdgeDiff.apply(
@@ -304,7 +306,7 @@ public class GraphIngestionPipeline {
           importName,
           provenance,
           nodeSubGraphs,
-          writtenNodes.getOutput(),
+          writtenNodes,
           useDataBoost);
       IncrementalTimeSeriesDiff.apply(
           pipeline,

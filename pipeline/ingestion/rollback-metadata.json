@@ -56,6 +56,20 @@
             "helpText": "Local Spanner emulator host override (e.g. localhost:15000).",
             "paramType": "TEXT",
             "isOptional": true
+        },
+        {
+            "name": "asyncSpannerWrite",
+            "label": "Async Spanner Write",
+            "helpText": "When true, write PK-sorted MutationGroups via bounded AsyncSpannerWrite instead of SpannerIO.write().",
+            "paramType": "TEXT",
+            "isOptional": true
+        },
+        {
+            "name": "asyncSpannerMaxInFlight",
+            "label": "Async Spanner Max In-Flight Commits",
+            "helpText": "Maximum concurrent in-flight Spanner commits per worker thread in AsyncSpannerWrite.",
+            "paramType": "TEXT",
+            "isOptional": true
         }
     ]
 }

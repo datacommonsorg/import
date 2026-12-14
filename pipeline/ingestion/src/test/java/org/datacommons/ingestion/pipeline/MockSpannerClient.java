@@ -81,9 +81,9 @@ public class MockSpannerClient extends SpannerClient {
   }
 
   @Override
-  public SpannerWriteResult writeMutationGroups(
+  public PCollection<Void> writeMutationGroups(
       Pipeline pipeline, String name, PCollection<MutationGroup> mutationGroups) {
-    mutationGroups.apply(
+    return mutationGroups.apply(
         "Capture" + name + "MutationGroups",
         ParDo.of(
             new DoFn<MutationGroup, Void>() {
@@ -95,6 +95,5 @@ public class MockSpannerClient extends SpannerClient {
                 }
               }
             }));
-    return mockWriteResult;
   }
 }

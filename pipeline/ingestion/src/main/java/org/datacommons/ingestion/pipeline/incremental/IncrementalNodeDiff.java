@@ -20,7 +20,6 @@ import com.google.cloud.spanner.Struct;
 import java.util.List;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
-import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
@@ -49,7 +48,7 @@ public final class IncrementalNodeDiff {
 
   private IncrementalNodeDiff() {}
 
-  public static SpannerWriteResult apply(
+  public static PCollection<Void> apply(
       Pipeline pipeline,
       SpannerClient spannerClient,
       String importName,

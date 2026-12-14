@@ -50,7 +50,10 @@ public class SpannerClient implements Serializable {
   public static final int MAX_SPANNER_COLUMN_SIZE = 10 * 1024 * 1024;
   private static final int SPANNER_MAX_NUM_ROWS = 2000;
   private static final int SPANNER_MAX_NUM_MUTATIONS = 5000;
-  private static final int SPANNER_GROUPING_FACTOR = 1000;
+  // Grouping factor 1 avoids SpannerIO.write()'s redundant GatherSortCreateBatches 1 GiB/thread
+  // buffer since SpannerKeyRangePartition already groups and sorts by exact Spanner PK per bucket.
+  static final int SPANNER_GROUPING_FACTOR = 1;
+  private static final int DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT = 8;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).
@@ -74,6 +77,8 @@ public class SpannerClient implements Serializable {
   private final String observationTableName;
   private final int numShards;
   private final String emulatorHost;
+  private final boolean asyncSpannerWrite;
+  private final int asyncSpannerMaxInFlight;
 
   protected SpannerClient(Builder builder) {
     this.gcpProjectId = builder.gcpProjectId;
@@ -85,6 +90,8 @@ public class SpannerClient implements Serializable {
     this.observationTableName = builder.observationTableName;
     this.numShards = builder.numShards;
     this.emulatorHost = builder.emulatorHost;
+    this.asyncSpannerWrite = builder.asyncSpannerWrite;
+    this.asyncSpannerMaxInFlight = builder.asyncSpannerMaxInFlight;
   }
 
   /**
@@ -100,9 +107,12 @@ public class SpannerClient implements Serializable {
     return mutations.apply(name, getWriteTransform());
   }
 
-  public SpannerWriteResult writeMutationGroups(
+  public PCollection<Void> writeMutationGroups(
       Pipeline pipeline, String name, PCollection<MutationGroup> mutationGroups) {
-    return mutationGroups.apply(name, getWriteTransform().grouped());
+    if (asyncSpannerWrite) {
+      return mutationGroups.apply(name, getAsyncWriteTransform());
+    }
+    return mutationGroups.apply(name, getWriteTransform().grouped()).getOutput();
   }
 
   public PCollection<Void> deleteDataForImport(
@@ -197,6 +207,30 @@ public class SpannerClient implements Serializable {
             getDatabaseClient(spanner).singleUse().executeQuery(statement, LOW_PRIORITY)) {
       return resultSet.next() && resultSet.getLong(0) > 0;
     }
+  }
+
+  public SpannerConfig getWriteSpannerConfig() {
+    SpannerConfig config =
+        SpannerConfig.create()
+            .withProjectId(gcpProjectId)
+            .withInstanceId(spannerInstanceId)
+            .withDatabaseId(ValueProvider.StaticValueProvider.of(spannerDatabaseId))
+            .withCommitDeadline(Duration.standardSeconds(SPANNER_COMMIT_DEADLINE_SECONDS))
+            .withRpcPriority(RpcPriority.LOW);
+    if (emulatorHost != null && !emulatorHost.trim().isEmpty()) {
+      config = config.withEmulatorHost(ValueProvider.StaticValueProvider.of(emulatorHost.trim()));
+    }
+    return config;
+  }
+
+  public AsyncSpannerWrite getAsyncWriteTransform() {
+    return AsyncSpannerWrite.builder()
+        .spannerConfig(getWriteSpannerConfig())
+        .maxBatchRows(SPANNER_MAX_NUM_ROWS)
+        .maxBatchMutations(SPANNER_MAX_NUM_MUTATIONS)
+        .maxBatchBytes(SPANNER_BATCH_SIZE_BYTES)
+        .maxInFlight(asyncSpannerMaxInFlight)
+        .build();
   }
 
   public SpannerIO.Write getWriteTransform() {
@@ -295,6 +329,14 @@ public class SpannerClient implements Serializable {
     return emulatorHost;
   }
 
+  public boolean isAsyncSpannerWrite() {
+    return asyncSpannerWrite;
+  }
+
+  public int getAsyncSpannerMaxInFlight() {
+    return asyncSpannerMaxInFlight;
+  }
+
   /**
    * Prepares a SQL query for SpannerIO partitioned reads by conditionally prepending the
    * emulator-specific hint ({@code @{spanner_emulator.disable_query_partitionability_check=true}})
@@ -344,6 +386,8 @@ public class SpannerClient implements Serializable {
     private String observationTableName = "Observation";
     private int numShards = 0;
     private String emulatorHost;
+    private boolean asyncSpannerWrite = true;
+    private int asyncSpannerMaxInFlight = DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT;
 
     private Builder() {}
 
@@ -389,6 +433,16 @@ public class SpannerClient implements Serializable {
 
     public Builder emulatorHost(String emulatorHost) {
       this.emulatorHost = emulatorHost;
+      return this;
+    }
+
+    public Builder asyncSpannerWrite(boolean asyncSpannerWrite) {
+      this.asyncSpannerWrite = asyncSpannerWrite;
+      return this;
+    }
+
+    public Builder asyncSpannerMaxInFlight(int asyncSpannerMaxInFlight) {
+      this.asyncSpannerMaxInFlight = asyncSpannerMaxInFlight;
       return this;
     }
 
