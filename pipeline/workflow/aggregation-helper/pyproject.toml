@@ -40,7 +40,6 @@ bypass-selection = true
 dev = [
     "pytest",
     "pytest-cov==7.1.0",
-    "httpx",
 ]
 
 [tool.pytest.ini_options]
