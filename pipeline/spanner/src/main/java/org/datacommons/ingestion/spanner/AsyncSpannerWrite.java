@@ -83,7 +83,7 @@ public class AsyncSpannerWrite
   public static final int DEFAULT_MAX_BATCH_ROWS = 2000;
   public static final int DEFAULT_MAX_BATCH_MUTATIONS = 5000;
   public static final long DEFAULT_MAX_BATCH_BYTES = 1024L * 1024L;
-  public static final int DEFAULT_MAX_IN_FLIGHT = 8;
+  public static final int DEFAULT_MAX_IN_FLIGHT = 2;
 
   private static final int MAX_TRANSIENT_RETRIES = 10;
   private static final long INITIAL_RETRY_BACKOFF_MS = 100L;

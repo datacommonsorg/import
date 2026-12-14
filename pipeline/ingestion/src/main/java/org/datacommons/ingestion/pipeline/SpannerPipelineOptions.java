@@ -69,7 +69,7 @@ public interface SpannerPipelineOptions extends PipelineOptions {
   void setAsyncSpannerWrite(boolean asyncSpannerWrite);
 
   @Description("Maximum concurrent in-flight Spanner commits per worker thread in AsyncSpannerWrite.")
-  @Default.Integer(8)
+  @Default.Integer(2)
   int getAsyncSpannerMaxInFlight();
 
   void setAsyncSpannerMaxInFlight(int asyncSpannerMaxInFlight);
