@@ -85,8 +85,9 @@ public class AsyncSpannerWrite
   public static final long DEFAULT_MAX_BATCH_BYTES = 1024L * 1024L;
   public static final int DEFAULT_MAX_IN_FLIGHT = 8;
 
-  private static final int MAX_ABORTED_RETRIES = 5;
+  private static final int MAX_TRANSIENT_RETRIES = 10;
   private static final long INITIAL_RETRY_BACKOFF_MS = 100L;
+  private static final long MAX_RETRY_BACKOFF_MS = 10_000L;
 
   private final SpannerConfig spannerConfig;
   private final int maxBatchRows;
@@ -551,6 +552,18 @@ public class AsyncSpannerWrite
       }
     }
 
+    private static boolean isRetryableSpannerError(SpannerException e) {
+      if (e.isRetryable()) {
+        return true;
+      }
+      ErrorCode code = e.getErrorCode();
+      return code == ErrorCode.ABORTED
+          || code == ErrorCode.DEADLINE_EXCEEDED
+          || code == ErrorCode.UNAVAILABLE
+          || code == ErrorCode.RESOURCE_EXHAUSTED
+          || code == ErrorCode.INTERNAL;
+    }
+
     private void writeWithAbortedRetry(List<Mutation> batch) {
       long backoffMs = INITIAL_RETRY_BACKOFF_MS;
       for (int attempt = 0; ; attempt++) {
@@ -558,10 +571,18 @@ public class AsyncSpannerWrite
           writer.writeBatch(batch);
           return;
         } catch (SpannerException e) {
-          if (e.getErrorCode() == ErrorCode.ABORTED && attempt < MAX_ABORTED_RETRIES) {
+          if (isRetryableSpannerError(e) && attempt < MAX_TRANSIENT_RETRIES) {
             long delayMs = e.getRetryDelayInMillis();
-            long sleepMs = delayMs > 0 ? delayMs : backoffMs;
-            backoffMs = Math.min(backoffMs * 2, 5000L);
+            long jitterMs = java.util.concurrent.ThreadLocalRandom.current().nextLong(0, Math.max(1L, backoffMs / 2));
+            long sleepMs = delayMs > 0 ? delayMs : backoffMs + jitterMs;
+            backoffMs = Math.min(backoffMs * 2, MAX_RETRY_BACKOFF_MS);
+            LOGGER.warn(
+                "Transient Spanner {} on async batch of {} mutations (attempt {}/{}), backing off {}ms",
+                e.getErrorCode(),
+                batch.size(),
+                attempt + 1,
+                MAX_TRANSIENT_RETRIES,
+                sleepMs);
             try {
               Thread.sleep(sleepMs);
             } catch (InterruptedException ie) {
