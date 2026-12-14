@@ -18,11 +18,13 @@ import com.google.cloud.Timestamp;
 import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
+import com.google.cloud.spanner.TimestampBound;
 import com.google.common.collect.Lists;
 import com.google.gson.JsonParser;
 import java.io.Serializable;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -34,11 +36,15 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.transforms.Create;
+import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.Wait;
+import org.apache.beam.sdk.transforms.join.CoGbkResult;
+import org.apache.beam.sdk.transforms.join.CoGroupByKey;
+import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
 import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
@@ -141,6 +147,17 @@ public class SpannerRollbackPipeline implements Serializable {
           TABLE_LINKED_EDGE);
     }
 
+    if (options.getIncrementalRollback()) {
+      boolean useDataBoost = options.getUseDataBoost();
+      LOGGER.info(
+          "Running Incremental Data-Boost Rollback (useDataBoost={}) to T_pre: {}",
+          useDataBoost,
+          tPre);
+      buildIncrementalPipeline(
+          pipeline, tPre, targetProvenances, includeLinkedEdge, useDataBoost, spannerClient);
+      return;
+    }
+
     // Phase 1: Partitioned Deletions at HEAD
     DeletionSignals delSignals =
         applyHeadDeletions(pipeline, targetProvenances, includeLinkedEdge, spannerClient);
@@ -156,6 +173,241 @@ public class SpannerRollbackPipeline implements Serializable {
 
     // Phase 4: Parallel Multi-Track Referential Integrity Write DAG
     writeRestorationDags(pipeline, spannerClient, delSignals, snapshots, nodeReconciliation);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Incremental Data-Boost Rollback DAG (skips SpannerPartitionedDeleteFn)
+  // ---------------------------------------------------------------------------
+  private static void buildIncrementalPipeline(
+      Pipeline pipeline,
+      Timestamp tPre,
+      List<String> targetProvenances,
+      boolean includeLinkedEdge,
+      boolean useDataBoost,
+      SpannerClient spannerClient) {
+    // Track 1: Incremental TimeSeries + Observation diff (T_pre vs NOW via Data Boost)
+    IncrementalTimeSeriesRollbackDiff.apply(
+        pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
+
+    // Track 2: Node + NodeEmbedding reconciliation + Incremental Edge diff (T_pre vs NOW)
+    NodeReconciliationResult nodeReconciliation =
+        reconcileSharedEntities(
+            pipeline, tPre, spannerClient, useDataBoost, /* skipUnchangedNodes= */ true);
+    PCollectionTuple edgeDiff =
+        IncrementalEdgeRollbackDiff.readAndDiff(
+            pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
+
+    SpannerWriteResult writtenNodes =
+        spannerClient.writeMutations(
+            pipeline, "WriteRestoredNodes", nodeReconciliation.restoreNodeMutations());
+    SpannerWriteResult writtenEdgeDeletes =
+        spannerClient.writeMutations(
+            pipeline,
+            "WriteDeletedEdges",
+            edgeDiff.get(IncrementalEdgeRollbackDiff.EDGE_DELETE_TAG));
+    PCollection<Mutation> edgeRestores =
+        edgeDiff
+            .get(IncrementalEdgeRollbackDiff.EDGE_RESTORE_TAG)
+            .apply("WaitOnWrittenNodesForEdges", Wait.on(writtenNodes.getOutput()));
+    spannerClient.writeMutations(pipeline, "WriteRestoredEdges", edgeRestores);
+
+    SpannerWriteResult writtenEmbDeletes =
+        spannerClient.writeMutations(
+            pipeline, "WriteDeletedNodeEmbeddings", nodeReconciliation.deleteEmbeddingMutations());
+    PCollection<Mutation> embRestores =
+        nodeReconciliation
+            .restoreEmbeddingMutations()
+            .apply("WaitOnWrittenNodesForEmbeddings", Wait.on(writtenNodes.getOutput()))
+            .apply("WaitOnDeletedEmbeddingsForRestore", Wait.on(writtenEmbDeletes.getOutput()));
+    spannerClient.writeMutations(pipeline, "WriteRestoredNodeEmbeddings", embRestores);
+
+    // Edge is interleaved in Node without ON DELETE CASCADE, so delete edges added after T_pre
+    // before deleting newly added parent nodes.
+    PCollection<Mutation> deleteNodes =
+        nodeReconciliation
+            .deleteNodeMutations()
+            .apply("WaitOnDelEdgesForNodeDelete", Wait.on(writtenEdgeDeletes.getOutput()));
+    spannerClient.writeMutations(pipeline, "WriteDeletedNodes", deleteNodes);
+
+    // Track 3: Incremental LinkedEdge diff (when table exists)
+    if (includeLinkedEdge) {
+      applyIncrementalLinkedEdgeDiff(pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
+    }
+
+    // Track 4: Incremental KeyValueStore diff
+    applyIncrementalKeyValueStoreDiff(
+        pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
+  }
+
+  private static void applyIncrementalLinkedEdgeDiff(
+      Pipeline pipeline,
+      SpannerClient spannerClient,
+      Timestamp tPre,
+      List<String> targetProvenances,
+      boolean useDataBoost) {
+    String linkedEdgeColumns = String.join(", ", LinkedEdgeRecord.READ_COLUMNS);
+    String query =
+        spannerClient.formatPartitionQuery(
+            HISTORICAL_PROVENANCE_QUERY_TEMPLATE, linkedEdgeColumns, TABLE_LINKED_EDGE);
+    Statement stmt =
+        Statement.newBuilder(query).bind("provenances").toStringArray(targetProvenances).build();
+    SpannerIO.Read baseRead = spannerClient.getReadTransform(useDataBoost);
+
+    TupleTag<LinkedEdgeRecord> preTag = new TupleTag<LinkedEdgeRecord>() {};
+    TupleTag<LinkedEdgeRecord> nowTag = new TupleTag<LinkedEdgeRecord>() {};
+    TupleTag<Mutation> restoreTag = new TupleTag<Mutation>() {};
+    TupleTag<Mutation> deleteTag = new TupleTag<Mutation>() {};
+
+    PCollection<KV<String, LinkedEdgeRecord>> preRows =
+        pipeline
+            .apply(
+                "ReadPreLinkedEdges",
+                baseRead.withTimestampBound(TimestampBound.ofReadTimestamp(tPre)).withQuery(stmt))
+            .apply("KeyPreLinkedEdges", ParDo.of(new StructToLinkedEdgeKvFn()));
+    PCollection<KV<String, LinkedEdgeRecord>> nowRows =
+        pipeline
+            .apply(
+                "ReadNowLinkedEdges",
+                baseRead.withTimestampBound(TimestampBound.strong()).withQuery(stmt))
+            .apply("KeyNowLinkedEdges", ParDo.of(new StructToLinkedEdgeKvFn()));
+
+    PCollectionTuple diff =
+        KeyedPCollectionTuple.of(preTag, preRows)
+            .and(nowTag, nowRows)
+            .apply("CoGroupRollbackLinkedEdges", CoGroupByKey.create())
+            .apply(
+                "DiffRollbackLinkedEdges",
+                ParDo.of(
+                        new DoFn<KV<String, CoGbkResult>, Mutation>() {
+                          @ProcessElement
+                          public void processElement(
+                              @Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
+                            CoGbkResult res = kv.getValue();
+                            LinkedEdgeRecord pre = null;
+                            for (LinkedEdgeRecord r : res.getAll(preTag)) {
+                              pre = r;
+                              break;
+                            }
+                            LinkedEdgeRecord now = null;
+                            for (LinkedEdgeRecord r : res.getAll(nowTag)) {
+                              now = r;
+                              break;
+                            }
+                            if (pre != null && now == null) {
+                              out.get(restoreTag).output(pre.toMutation(TABLE_LINKED_EDGE));
+                            } else if (pre == null && now != null) {
+                              com.google.cloud.spanner.Key pk =
+                                  com.google.cloud.spanner.Key.of(
+                                      now.predicate(),
+                                      now.ancestor(),
+                                      now.childType(),
+                                      now.child(),
+                                      now.provenance());
+                              out.get(deleteTag).output(Mutation.delete(TABLE_LINKED_EDGE, pk));
+                            }
+                          }
+                        })
+                    .withOutputTags(restoreTag, TupleTagList.of(deleteTag)));
+
+    spannerClient.writeMutations(pipeline, "WriteRestoredLinkedEdges", diff.get(restoreTag));
+    spannerClient.writeMutations(pipeline, "WriteDeletedLinkedEdges", diff.get(deleteTag));
+  }
+
+  private static final class StructToLinkedEdgeKvFn
+      extends DoFn<Struct, KV<String, LinkedEdgeRecord>> {
+    @ProcessElement
+    public void processElement(
+        @Element Struct row, OutputReceiver<KV<String, LinkedEdgeRecord>> out) {
+      LinkedEdgeRecord rec = LinkedEdgeRecord.from(row);
+      String k =
+          String.join(
+              "\u001f",
+              rec.predicate(),
+              rec.ancestor(),
+              rec.childType(),
+              rec.child(),
+              rec.provenance());
+      out.output(KV.of(k, rec));
+    }
+  }
+
+  private static void applyIncrementalKeyValueStoreDiff(
+      Pipeline pipeline,
+      SpannerClient spannerClient,
+      Timestamp tPre,
+      List<String> targetProvenances,
+      boolean useDataBoost) {
+    String kvColumns = String.join(", ", KeyValueStoreRecord.READ_COLUMNS);
+    String query = spannerClient.formatPartitionQuery(HISTORICAL_KV_QUERY_TEMPLATE, kvColumns);
+    Statement stmt =
+        Statement.newBuilder(query).bind("provenances").toStringArray(targetProvenances).build();
+    SpannerIO.Read baseRead = spannerClient.getReadTransform(useDataBoost);
+
+    TupleTag<KeyValueStoreRecord> preTag = new TupleTag<KeyValueStoreRecord>() {};
+    TupleTag<KeyValueStoreRecord> nowTag = new TupleTag<KeyValueStoreRecord>() {};
+    TupleTag<Mutation> restoreTag = new TupleTag<Mutation>() {};
+    TupleTag<Mutation> deleteTag = new TupleTag<Mutation>() {};
+
+    PCollection<KV<String, KeyValueStoreRecord>> preRows =
+        pipeline
+            .apply(
+                "ReadPreKeyValueStore",
+                baseRead.withTimestampBound(TimestampBound.ofReadTimestamp(tPre)).withQuery(stmt))
+            .apply("KeyPreKeyValueStore", ParDo.of(new StructToKvStoreKvFn()));
+    PCollection<KV<String, KeyValueStoreRecord>> nowRows =
+        pipeline
+            .apply(
+                "ReadNowKeyValueStore",
+                baseRead.withTimestampBound(TimestampBound.strong()).withQuery(stmt))
+            .apply("KeyNowKeyValueStore", ParDo.of(new StructToKvStoreKvFn()));
+
+    PCollectionTuple diff =
+        KeyedPCollectionTuple.of(preTag, preRows)
+            .and(nowTag, nowRows)
+            .apply("CoGroupRollbackKeyValueStore", CoGroupByKey.create())
+            .apply(
+                "DiffRollbackKeyValueStore",
+                ParDo.of(
+                        new DoFn<KV<String, CoGbkResult>, Mutation>() {
+                          @ProcessElement
+                          public void processElement(
+                              @Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
+                            CoGbkResult res = kv.getValue();
+                            KeyValueStoreRecord pre = null;
+                            for (KeyValueStoreRecord r : res.getAll(preTag)) {
+                              pre = r;
+                              break;
+                            }
+                            KeyValueStoreRecord now = null;
+                            for (KeyValueStoreRecord r : res.getAll(nowTag)) {
+                              now = r;
+                              break;
+                            }
+                            if (pre != null && !Objects.equals(pre, now)) {
+                              out.get(restoreTag).output(pre.toMutation(TABLE_KEY_VALUE_STORE));
+                            } else if (pre == null && now != null) {
+                              com.google.cloud.spanner.Key pk =
+                                  com.google.cloud.spanner.Key.of(
+                                      now.type(), now.key(), now.provenance());
+                              out.get(deleteTag).output(Mutation.delete(TABLE_KEY_VALUE_STORE, pk));
+                            }
+                          }
+                        })
+                    .withOutputTags(restoreTag, TupleTagList.of(deleteTag)));
+
+    spannerClient.writeMutations(pipeline, "WriteRestoredKeyValueStore", diff.get(restoreTag));
+    spannerClient.writeMutations(pipeline, "WriteDeletedKeyValueStore", diff.get(deleteTag));
+  }
+
+  private static final class StructToKvStoreKvFn
+      extends DoFn<Struct, KV<String, KeyValueStoreRecord>> {
+    @ProcessElement
+    public void processElement(
+        @Element Struct row, OutputReceiver<KV<String, KeyValueStoreRecord>> out) {
+      KeyValueStoreRecord rec = KeyValueStoreRecord.from(row);
+      String k = String.join("\u001f", rec.type(), rec.key(), rec.provenance());
+      out.output(KV.of(k, rec));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -419,7 +671,17 @@ public class SpannerRollbackPipeline implements Serializable {
   // ---------------------------------------------------------------------------
   public static NodeReconciliationResult reconcileSharedEntities(
       Pipeline pipeline, Timestamp tPre, SpannerClient spannerClient) {
-    SpannerIO.Read baseRead = spannerClient.getReadTransform();
+    return reconcileSharedEntities(
+        pipeline, tPre, spannerClient, /* useDataBoost= */ false, /* skipUnchangedNodes= */ false);
+  }
+
+  public static NodeReconciliationResult reconcileSharedEntities(
+      Pipeline pipeline,
+      Timestamp tPre,
+      SpannerClient spannerClient,
+      boolean useDataBoost,
+      boolean skipUnchangedNodes) {
+    SpannerIO.Read baseRead = spannerClient.getReadTransform(useDataBoost);
 
     // TODO: Optimize node reconciliation for very large Node tables.
     // Querying Node by last_update_timestamp >= @tPre scans the Node table. As a future
@@ -455,7 +717,7 @@ public class SpannerRollbackPipeline implements Serializable {
                     .via(kv -> Lists.newArrayList(kv.getValue())))
             .apply(
                 "ReconcileNodeBatches",
-                ParDo.of(new ReconcileNodesFn(spannerClient, tPre))
+                ParDo.of(new ReconcileNodesFn(spannerClient, tPre, skipUnchangedNodes))
                     .withOutputTags(
                         RESTORE_NODES_TAG,
                         TupleTagList.of(DELETE_NODES_TAG).and(RESTORED_NODE_IDS_TAG)));

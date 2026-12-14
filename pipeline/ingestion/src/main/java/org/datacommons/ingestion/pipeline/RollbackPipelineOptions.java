@@ -14,6 +14,7 @@
 
 package org.datacommons.ingestion.pipeline;
 
+import org.apache.beam.sdk.options.Default;
 import org.apache.beam.sdk.options.Description;
 
 /** RollbackPipelineOptions interface for defining Spanner time-travel rollback options. */
@@ -22,4 +23,19 @@ public interface RollbackPipelineOptions extends SpannerPipelineOptions {
   String getRollbackTimestamp();
 
   void setRollbackTimestamp(String rollbackTimestamp);
+
+  @Description(
+      "When true, diff TimeSeries/Observation/Edge/Node state at T_pre against HEAD and apply only"
+          + " changed rows instead of partitioned-deleting and rewriting the entire provenance.")
+  @Default.Boolean(false)
+  boolean getIncrementalRollback();
+
+  void setIncrementalRollback(boolean incrementalRollback);
+
+  @Description(
+      "When true, use Spanner Data Boost for partitioned rollback reads where supported.")
+  @Default.Boolean(true)
+  boolean getUseDataBoost();
+
+  void setUseDataBoost(boolean useDataBoost);
 }

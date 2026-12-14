@@ -23,8 +23,10 @@ import com.google.cloud.spanner.SpannerException;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.TimestampBound;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
@@ -45,6 +47,9 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
 
   private final SpannerClient spannerClient;
   private final com.google.cloud.Timestamp tPre;
+  private final boolean skipUnchanged;
+  private final Counter unchangedNodesCounter =
+      Metrics.counter(ReconcileNodesFn.class, "rollback_nodes_unchanged");
   private final Counter restoredNodesCounter =
       Metrics.counter(ReconcileNodesFn.class, "rollback_restored_nodes");
   private final Counter deletedNodesCounter =
@@ -53,8 +58,14 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
   private transient DatabaseClient dbClient;
 
   public ReconcileNodesFn(SpannerClient spannerClient, com.google.cloud.Timestamp tPre) {
+    this(spannerClient, tPre, /* skipUnchanged= */ false);
+  }
+
+  public ReconcileNodesFn(
+      SpannerClient spannerClient, com.google.cloud.Timestamp tPre, boolean skipUnchanged) {
     this.spannerClient = spannerClient;
     this.tPre = tPre;
+    this.skipUnchanged = skipUnchanged;
   }
 
   @Setup
@@ -76,31 +87,26 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
       return;
     }
 
+    KeySet batchKeys = toKeySet(batch);
+    Map<String, NodeRecord> nowNodes =
+        skipUnchanged ? readNodes(batchKeys, TimestampBound.strong()) : null;
+
+    Set<String> preIds = new HashSet<>();
     Set<String> restoredIds = new HashSet<>();
-    try (ResultSet rs =
-        dbClient
-            .singleUse(TimestampBound.ofReadTimestamp(tPre))
-            .read(
-                SpannerRollbackPipeline.TABLE_NODE,
-                toKeySet(batch),
-                NodeRecord.READ_COLUMNS,
-                SpannerClient.LOW_PRIORITY)) {
-      while (rs.next()) {
-        Struct row = rs.getCurrentRowAsStruct();
-        String id = row.getString(NodeRecord.COL_SUBJECT_ID);
-        restoredIds.add(id);
-        restoredNodesCounter.inc();
-        receiver
-            .get(RESTORE_NODES_TAG)
-            .output(NodeRecord.from(row).toMutation(SpannerRollbackPipeline.TABLE_NODE));
+    Map<String, NodeRecord> preNodes = readNodes(batchKeys, TimestampBound.ofReadTimestamp(tPre));
+    for (Map.Entry<String, NodeRecord> entry : preNodes.entrySet()) {
+      String id = entry.getKey();
+      NodeRecord preNode = entry.getValue();
+      preIds.add(id);
+      if (skipUnchanged && preNode.equals(nowNodes.get(id))) {
+        unchangedNodesCounter.inc();
+        continue;
       }
-    } catch (SpannerException e) {
-      throw new IllegalStateException(
-          String.format(
-              "Failed historical read on '%s' at T_pre (%s). "
-                  + "Verify that T_pre is within Spanner's version retention period.",
-              SpannerRollbackPipeline.TABLE_NODE, tPre),
-          e);
+      restoredIds.add(id);
+      restoredNodesCounter.inc();
+      receiver
+          .get(RESTORE_NODES_TAG)
+          .output(preNode.toMutation(SpannerRollbackPipeline.TABLE_NODE));
     }
 
     if (!restoredIds.isEmpty()) {
@@ -108,7 +114,7 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
     }
 
     batch.stream()
-        .filter(id -> !restoredIds.contains(id))
+        .filter(id -> !preIds.contains(id))
         .forEach(
             id -> {
               deletedNodesCounter.inc();
@@ -118,6 +124,32 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
                       Mutation.delete(
                           SpannerRollbackPipeline.TABLE_NODE, com.google.cloud.spanner.Key.of(id)));
             });
+  }
+
+  private Map<String, NodeRecord> readNodes(KeySet keys, TimestampBound bound) {
+    Map<String, NodeRecord> nodes = new HashMap<>();
+    try (ResultSet rs =
+        dbClient
+            .singleUse(bound)
+            .read(
+                SpannerRollbackPipeline.TABLE_NODE,
+                keys,
+                NodeRecord.READ_COLUMNS,
+                SpannerClient.LOW_PRIORITY)) {
+      while (rs.next()) {
+        Struct row = rs.getCurrentRowAsStruct();
+        NodeRecord rec = NodeRecord.from(row);
+        nodes.put(rec.subjectId(), rec);
+      }
+    } catch (SpannerException e) {
+      throw new IllegalStateException(
+          String.format(
+              "Failed read on '%s' (bound=%s, T_pre=%s). "
+                  + "Verify that T_pre is within Spanner's version retention period.",
+              SpannerRollbackPipeline.TABLE_NODE, bound, tPre),
+          e);
+    }
+    return nodes;
   }
 
   private static KeySet toKeySet(List<String> subjectIds) {
