@@ -183,3 +183,52 @@ def test_validate_only_validates_but_writes_no_jsonld():
   assert failure["error"]["type"] == "PreprocessorError"
   assert not failure["records"]
   assert failure["ingestion_report"]["validation"]["passed"] is False
+
+
+def test_columnar_observation_validation_matches_node_evaluation():
+  import pandas as pd
+  from stats.validation.node_validation import load_engine
+  from stats.validation.node_validation import NodeValidation
+  from stats.validation.node_validation import observation_nodes
+
+  df = pd.DataFrame(
+      {
+          "variable": [
+              "dcid:Count_Person", "", "dcid:", "dcid:Count_Person",
+              "dcid:Count_Person"
+          ],
+          "dcid:observationAbout": [
+              "dcid:geoId/06", "dcid:geoId/06", "dcid:geoId/06", "",
+              "dcid:geoId/07"
+          ],
+          "date": ["2020", "2020-01", "2020/13", "", " 2021 "],
+          "value": ["10", "abc", "inf", "42.5", "-3.2e1"],
+          "unit": ["dcid:USD", "", "", "", "dcid:Person"],
+          "scaling_factor": ["", "100", "bad", "", ""],
+          "measurement_method": ["", "", "", "", ""],
+          "observation_period": ["", "P1Y", "bad", "", ""],
+      },
+      index=[0, 2, 3, 5, 8],  # Non-contiguous index (simulates dropped NA rows)
+  )
+  col_map = {
+      "variable": "var_col",
+      "dcid:observationAbout": "place_col",
+      "date": "date_col",
+      "value": "val_col",
+      "unit": "unit_col",
+      "scaling_factor": "scale_col",
+      "observation_period": "period_col",
+  }
+  entity_props = ["dcid:observationAbout"]
+  engine = load_engine()
+
+  via_nodes = NodeValidation(engine)
+  rows = [i + 2 for i in df.index]
+  via_nodes.observe(
+      observation_nodes(df, "case.csv", col_map, entity_props, rows))
+
+  via_columns = NodeValidation(engine)
+  via_columns.observe_observations(df, "case.csv", col_map, entity_props)
+
+  assert engine.finalize(via_columns.result).to_dict() == engine.finalize(
+      via_nodes.result).to_dict()

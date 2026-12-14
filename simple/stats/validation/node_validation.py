@@ -22,12 +22,14 @@ VALIDATION.md.
 
 from collections.abc import Callable
 import os
+from typing import Any
 
 from import_validation.nodes import BatchResult
 from import_validation.nodes import Node
 from import_validation.nodes import NodeEngine
 from import_validation.nodes import SourceLocation
 from import_validation.nodes import Value
+from import_validation.nodes import ValueKind
 import pandas as pd
 from stats import constants
 from stats.graph.data import strip_namespace
@@ -54,25 +56,89 @@ def _literal(text: str, column: str | None) -> Value:
   return Value.literal(text, column)
 
 
-# Observation columns: the property each holds and how its cells are read.
+# Observation columns: the property each holds, how its cells are read for
+# `list[Node]`, and its `ValueKind` for the columnar fast-path.
 _OBSERVATION_PROPERTIES: dict[str,
-                              tuple[str,
-                                    Callable[[str, str | None], Value]]] = {
+                              tuple[str, Callable[[str, str | None], Value],
+                                    ValueKind]] = {
                                         constants.COLUMN_VARIABLE:
-                                            ("variableMeasured", _reference),
+                                            ("variableMeasured", _reference,
+                                             ValueKind.REFERENCE),
                                         constants.COLUMN_DATE:
-                                            ("observationDate", _text),
+                                            ("observationDate", _text,
+                                             ValueKind.TEXT),
                                         constants.COLUMN_VALUE:
-                                            ("value", _literal),
+                                            ("value", _literal, ValueKind.NUMBER
+                                            ),
                                         constants.COLUMN_UNIT:
-                                            ("unit", _reference),
+                                            ("unit", _reference,
+                                             ValueKind.REFERENCE),
                                         constants.COLUMN_SCALING_FACTOR:
-                                            ("scalingFactor", _literal),
+                                            ("scalingFactor", _literal,
+                                             ValueKind.NUMBER),
                                         constants.COLUMN_MEASUREMENT_METHOD:
-                                            ("measurementMethod", _reference),
+                                            ("measurementMethod", _reference,
+                                             ValueKind.REFERENCE),
                                         constants.COLUMN_OBSERVATION_PERIOD:
-                                            ("observationPeriod", _text),
+                                            ("observationPeriod", _text,
+                                             ValueKind.TEXT),
                                     }
+
+# Columns whose namespaces/whitespace are already stripped by
+# `_apply_property_defaults` + `_strip_namespaces` in VariablePerRowImporter.
+_PRE_STRIPPED_COLUMNS = frozenset({
+    constants.COLUMN_VARIABLE,
+    constants.COLUMN_DATE,
+    constants.COLUMN_VALUE,
+    constants.COLUMN_UNIT,
+    constants.COLUMN_SCALING_FACTOR,
+    constants.COLUMN_MEASUREMENT_METHOD,
+    constants.COLUMN_OBSERVATION_PERIOD,
+})
+
+# Max distinct raw reference strings cached across chunks of one task.
+_MAX_REF_CACHE = 1 << 17
+
+
+def _strip_one_ref(v: Any) -> str:
+  if isinstance(v, str):
+    s = v.strip()
+    idx = s.find(":")
+    return s[idx + 1:].strip() if idx != -1 else s
+  if v is None or pd.isna(v):
+    return ""
+  s = str(v).strip()
+  idx = s.find(":")
+  return s[idx + 1:].strip() if idx != -1 else s
+
+
+def _strip_namespace_values(series: pd.Series,
+                            cache: dict[str, str] | None = None) -> list[str]:
+  """Strips whitespace and namespace prefixes from a Series into a list."""
+  raw = series.tolist()
+  if cache is None:
+    return [_strip_one_ref(v) for v in raw]
+  out = list(map(cache.get, raw))
+  if None in out:
+    for i, cleaned in enumerate(out):
+      if cleaned is None:
+        cell = raw[i]
+        stripped = _strip_one_ref(cell)
+        if isinstance(cell, str):
+          if len(cache) >= _MAX_REF_CACHE:
+            cache.clear()
+          cache[cell] = stripped
+        out[i] = stripped
+  return out
+
+
+def _strip_text_values(series: pd.Series) -> list[str]:
+  """Strips surrounding whitespace from a Series into a list."""
+  return [
+      v.strip() if isinstance(v, str) else
+      ("" if v is None or pd.isna(v) else str(v).strip())
+      for v in series.tolist()
+  ]
 
 
 def load_engine() -> NodeEngine:
@@ -106,7 +172,7 @@ def observation_nodes(df: pd.DataFrame, file_path: str,
   readers = []  # (logical column, property, read cell)
   for column in df.columns:
     if column in _OBSERVATION_PROPERTIES:
-      prop, read = _OBSERVATION_PROPERTIES[column]
+      prop, read, _ = _OBSERVATION_PROPERTIES[column]
     elif column in entity_properties:
       prop, read = strip_namespace(column), _reference
     else:
@@ -164,8 +230,68 @@ class NodeValidation:
   def __init__(self, engine: NodeEngine) -> None:
     self._engine = engine
     self.result = BatchResult()
+    self._ref_cache: dict[str, str] = {}
 
   def observe(self, nodes: list[Node]) -> None:
     """Validates `nodes` together and folds the result into `self.result`."""
     if nodes:
-      self.result = self.result.merge(self._engine.evaluate(nodes))
+      self.result.merge_in_place(self._engine.evaluate(nodes))
+
+  def observe_observations(
+      self,
+      df: pd.DataFrame,
+      file_path: str,
+      csv_columns: dict[str, str],
+      entity_properties: list[str],
+      *,
+      pre_stripped: bool = False,
+  ) -> None:
+    """Validates a chunk of observation rows via the columnar fast-path.
+
+    Produces the exact same `BatchResult` as `observe(observation_nodes(...))`
+    without allocating per-row `Node`/`Value`/`SourceLocation` objects.
+    """
+    n = len(df)
+    if n == 0:
+      return
+
+    columns: dict[str, Any] = {}
+    value_kinds: dict[str, ValueKind] = {}
+    column_names: dict[str, str | None] = {}
+    entity_prop_set = set(entity_properties)
+
+    for col in df.columns:
+      if col in _OBSERVATION_PROPERTIES:
+        prop, _, kind = _OBSERVATION_PROPERTIES[col]
+        if pre_stripped and col in _PRE_STRIPPED_COLUMNS:
+          columns[prop] = df[col]
+        elif kind == ValueKind.REFERENCE:
+          columns[prop] = _strip_namespace_values(df[col], self._ref_cache)
+        else:
+          columns[prop] = _strip_text_values(df[col])
+        value_kinds[prop] = kind
+        column_names[prop] = csv_columns.get(col)
+      elif col in entity_prop_set:
+        prop = strip_namespace(col)
+        columns[prop] = _strip_namespace_values(df[col], self._ref_cache)
+        value_kinds[prop] = ValueKind.REFERENCE
+        column_names[prop] = csv_columns.get(col)
+
+    if isinstance(df.index, pd.RangeIndex) and df.index.step == 1:
+      row_offset = df.index.start + 2
+      rows = None
+    else:
+      row_offset = 2
+      rows = df.index.to_numpy(copy=False) + 2
+
+    batch = self._engine.evaluate_columns(
+        STAT_VAR_OBSERVATION,
+        columns,
+        num_rows=n,
+        value_kinds=value_kinds,
+        file=file_path,
+        row_offset=row_offset,
+        rows=rows,
+        column_names=column_names,
+    )
+    self.result.merge_in_place(batch)

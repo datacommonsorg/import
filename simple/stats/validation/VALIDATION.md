@@ -71,15 +71,18 @@ sequenceDiagram
 2. **Convert and evaluate per chunk, in the workers.** Each importer converts
    the chunk it is about to write into `list[Node]` and calls
    `NodeValidation.observe` ([`node_validation.py`](node_validation.py)):
-   - **Observation CSV rows** become `StatVarObservation` nodes, after column
-     mappings and config defaults: `variable` → `variableMeasured`, entity
-     columns (e.g. `observationAbout`) → references, `date` →
-     `observationDate`, `value`, `unit`, `scalingFactor`,
-     `measurementMethod`, `observationPeriod`. Each node has its file and
-     spreadsheet row, and each value its CSV column. Rows whose value is
-     empty or an NA token (`n/a`, `-`, ...) are missing values, dropped as
-     before; everything else is validated, including rows that used to be
-     written silently (e.g. without a date).
+   - **Observation CSV rows** are validated as `StatVarObservation` via the
+     engine's columnar fast-path (`NodeValidation.observe_observations` →
+     `NodeEngine.evaluate_columns`), after column mappings, config defaults,
+     and namespace stripping: `variable` → `variableMeasured`, entity columns
+     (e.g. `observationAbout`) → references, `date` → `observationDate`,
+     `value`, `unit`, `scalingFactor`, `measurementMethod`,
+     `observationPeriod`. This avoids per-row `Node`/`Value`/`SourceLocation`
+     allocations on the happy path while producing the exact same counts,
+     samples, and locations (file, spreadsheet row, CSV column). Rows whose
+     value is empty or an NA token (`n/a`, `-`, ...) are missing values,
+     dropped as before; everything else is validated, including rows that used
+     to be written silently (e.g. without a date).
    - **Triples** (MCF files, entities CSVs) are grouped by subject into nodes:
      `typeOf` → types, `object_id` → REFERENCE, `object_value` → TEXT or
      NUMBER. They have the file as location, without a row. Provenance and
@@ -166,4 +169,3 @@ preprocessor and rules run again then.
   conformance as a warning.
 - The summary and differ checks (StatVar summary, deletion checks) as
   rules of the same report.
-- Evaluating rules column-wise on each chunk, for the largest imports.

@@ -14,7 +14,6 @@
 
 import json
 
-from import_validation.nodes import Node
 import pandas as pd
 from stats import constants
 from stats.graph.data import FileValidationError
@@ -30,7 +29,6 @@ from stats.importers.importer import mapping_errors
 from stats.importers.importer import missing_column_mappings_error
 from stats.importers.importer import read_csv_columns
 from stats.report.model.summary import ValidationErrorType
-from stats.validation.node_validation import observation_nodes
 from stats.writer.graph_writer import GraphWriter
 from util.filesystem import File
 
@@ -212,30 +210,28 @@ class VariablePerRowImporter(Importer):
         if chunk_df.empty:
           continue
         # Rows whose value is empty or an NA token are missing values, not
-        # observations, so they are dropped before validation.
-        mapped_df = (self._apply_column_mappings(chunk_df).pipe(
-            filter_invalid_observation_values).pipe(_apply_property_defaults,
-                                                    obs_props))
+        # observations, so they are dropped before validation. Strip namespaces
+        # and whitespace once before validation so the columnar validator sees
+        # the cleaned columns directly without re-stripping them.
+        mapped_df = (self._apply_column_mappings(
+            chunk_df).pipe(filter_invalid_observation_values).pipe(
+                _apply_property_defaults,
+                obs_props).pipe(_strip_namespaces, provenance))
         if self.validation:
-          self.validation.observe(self._observation_nodes(mapped_df))
-        observations_df = (mapped_df.pipe(
-            self._serialize_custom_dimensions, obs_props.properties).pipe(
-                self._ensure_entity_column).pipe(_strip_namespaces, provenance))
+          self.validation.observe_observations(mapped_df,
+                                               self.input_file.path,
+                                               self.column_mappings,
+                                               self.custom_dimensions,
+                                               pre_stripped=True)
+        observations_df = (mapped_df.pipe(self._serialize_custom_dimensions,
+                                          obs_props.properties).pipe(
+                                              self._ensure_entity_column))
         observations_df = observations_df[constants.OBSERVATION_COLUMNS]
         self.counts = self.counts.add(self.count_observations(observations_df))
         self.graph_writer.write_observations(
             observations_df,
             self.input_file,
             entity_properties=self.custom_dimensions)
-
-  def _observation_nodes(self, df: pd.DataFrame) -> list[Node]:
-    """Converts a chunk of mapped rows into nodes, for validation."""
-    # Chunks keep the row index of the stream they were read from (+2: the
-    # header is row 1). A part numbers its rows from its start; the Runner
-    # shifts them by the rows of the parts before it.
-    rows = [i + 2 for i in df.index]
-    return observation_nodes(df, self.input_file.path, self.column_mappings,
-                             self.custom_dimensions, rows)
 
   def _open_rows(self):
     """Opens a text stream of the CSV header and the rows to import."""
