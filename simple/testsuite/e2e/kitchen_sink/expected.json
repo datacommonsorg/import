@@ -76,33 +76,126 @@
       "passed": true,
       "rules": [
         {
+          "checked": 20,
+          "description": "Every node has a type. Only warns: an MCF block may add properties to a node that another block or file types.",
+          "message": "",
+          "ruleId": "dc.node.type",
+          "samples": [],
+          "severity": "WARNING",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 8,
+          "description": "Every observation measures one variable, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.variable_measured",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 8,
+          "description": "Every observation is about one entity, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.observation_about",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 8,
+          "description": "Every observation has one ISO-8601 date: YYYY, YYYY-MM or YYYY-MM-DD.",
+          "message": "",
+          "ruleId": "dc.obs.observation_date",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 8,
+          "description": "Every observation has one numeric value.",
+          "message": "",
+          "ruleId": "dc.obs.value",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
           "checked": 32,
+          "description": "Optional observation properties, when given, are single and well formed.",
           "message": "",
-          "ruleId": "dc.obs.required_props",
+          "ruleId": "dc.obs.optional_properties",
           "samples": [],
           "severity": "ERROR",
           "status": "PASSED",
-          "validator": "PROPERTY_CHECK",
           "violations": 0
         },
         {
-          "checked": 8,
+          "checked": 2,
+          "description": "Every statistical variable has one population type.",
           "message": "",
-          "ruleId": "dc.obs.date_format",
+          "ruleId": "dc.sv.population_type",
           "samples": [],
           "severity": "ERROR",
           "status": "PASSED",
-          "validator": "PROPERTY_CHECK",
           "violations": 0
         },
         {
-          "checked": 8,
+          "checked": 2,
+          "description": "Every statistical variable has one measured property.",
           "message": "",
-          "ruleId": "dc.obs.value_numeric",
+          "ruleId": "dc.sv.measured_property",
           "samples": [],
           "severity": "ERROR",
           "status": "PASSED",
-          "validator": "PROPERTY_CHECK",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "description": "Every statistical variable has one known stat type.",
+          "message": "",
+          "ruleId": "dc.sv.stat_type",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "description": "Advisory: statistical variables list their constraintProperties. Unconstrained variables (e.g. Count_Person) have none, so this only warns.",
+          "message": "",
+          "ruleId": "dc.sv.constraint_properties",
+          "samples": [
+            {
+              "column": null,
+              "file": "schema.mcf",
+              "message": "missing constraintProperties",
+              "row": null
+            },
+            {
+              "column": null,
+              "file": "schema.mcf",
+              "message": "missing constraintProperties",
+              "row": null
+            }
+          ],
+          "severity": "WARNING",
+          "status": "FAILED",
+          "violations": 2
+        },
+        {
+          "checked": 2,
+          "description": "A provenance's source is a single reference, and its URL a single http(s) URL. (That the source is given and defined is checked with the import's metadata.)",
+          "message": "",
+          "ruleId": "dc.provenance.source",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
           "violations": 0
         }
       ]

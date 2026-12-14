@@ -14,20 +14,28 @@
 """
 Node-level validation (PROTOTYPE): the built-in rules, run on every import.
 
-Each test checks the `validation` block of the ingestion report (and
-validation_output.json): per rule, its status, counts and samples with file,
-row and column. ERROR rules that fail make the run fail once every file is
-read, with one DATA_VALIDATION_FAILED handshake error per rule. See
+The rules are in stats/validation/builtin_rules.json. Each test checks the
+`validation` block of the ingestion report (and validation_output.json): per
+rule, its status, counts and samples with file, row and column. ERROR rules
+that fail make the run fail once every file is read, with one
+DATA_VALIDATION_FAILED handshake error per rule. See
 stats/validation/VALIDATION.md.
 """
 
+import json
 import os
 
 from testsuite.lib import builders as b
 from testsuite.lib import run as runlib
 
-_RULES = ("dc.obs.required_props", "dc.obs.date_format", "dc.obs.value_numeric")
+_RULES_PATH = os.path.join(os.path.dirname(__file__), "..", "stats",
+                           "validation", "builtin_rules.json")
 _E2E_DIR = os.path.join(os.path.dirname(__file__), "e2e")
+
+
+def _rule_ids() -> list[str]:
+  with open(_RULES_PATH, encoding="utf-8") as f:
+    return [r["id"] for r in json.load(f)["rules"]]
 
 
 def _rules(result: b.Result) -> dict[str, dict]:
@@ -46,13 +54,14 @@ def test_clean_rows_pass():
   result = b.run_csv(b.csv_file(b.obs_row(), b.obs_row("country/CAN")))
   assert result.error is None
   rules = _rules(result)
-  assert list(rules) == list(_RULES)
+  assert list(rules) == _rule_ids()
   assert {r["status"] for r in rules.values()} == {"PASSED"}
-  # 2 rows x 4 required properties; 2 dates; 2 values.
-  assert [r["checked"] for r in rules.values()] == [8, 2, 2]
+  assert rules["dc.obs.value"]["checked"] == 2
+  # The shared provenance.mcf is validated too.
+  assert rules["dc.provenance.source"]["checked"] == 2
   output = result.output["validation_output"]
   assert output["passed"] is True
-  assert [r["rule_id"] for r in output["results"]] == list(_RULES)
+  assert [r["rule_id"] for r in output["results"]] == _rule_ids()
 
 
 def test_bad_rows_are_reported_with_their_location():
@@ -61,24 +70,20 @@ def test_bad_rows_are_reported_with_their_location():
                  b.obs_row(value="lots")))
   b.assert_fails(result,
                  "PreprocessorError",
-                 "Data validation failed: Rule dc.obs.required_props FAILED",
+                 "Data validation failed: Rule dc.obs.observation_date FAILED",
                  handshake_error_types=("DATA_VALIDATION_FAILED",))
   rules = _rules(result)
   assert result.output["ingestion_report"]["validation"]["passed"] is False
-  assert _samples(rules["dc.obs.required_props"]) == [
-      ("case.csv", 3, "date", "missing observationDate")
-  ]
-  assert _samples(rules["dc.obs.date_format"]) == [
+  assert _samples(rules["dc.obs.observation_date"]) == [
+      ("case.csv", 3, "date", "missing observationDate"),
       ("case.csv", 4, "date",
-       "observationDate '2020/13' is not an ISO-8601 date")
+       "observationDate '2020/13' is not an ISO-8601 date"),
   ]
-  assert _samples(rules["dc.obs.value_numeric"]) == [
-      ("case.csv", 5, "value", "value 'lots' is not a number")
-  ]
+  assert _samples(rules["dc.obs.value"]) == [("case.csv", 5, "value",
+                                              "value 'lots' is not a number")]
   errors = result.output["handshake"]["errors"]
   assert [(e["file"], e["problemColumns"]) for e in errors
-         ] == [("case.csv", ["date"]), ("case.csv", ["date"]),
-               ("case.csv", ["value"])]
+         ] == [("case.csv", ["date"]), ("case.csv", ["value"])]
 
 
 def test_violations_in_every_file_are_collected_before_failing():
@@ -88,7 +93,7 @@ def test_violations_in_every_file_are_collected_before_failing():
           "case_b.csv": b.csv_file(b.obs_row(), b.obs_row(date="2020-13")),
       }, b.obs_config(b.OBS_MAPPINGS))
   assert result.error["type"] == "PreprocessorError"
-  rule = _rules(result)["dc.obs.date_format"]
+  rule = _rules(result)["dc.obs.observation_date"]
   assert (rule["checked"], rule["violations"]) == (3, 2)
   assert [(s["file"], s["row"]) for s in rule["samples"]] == [("case_a.csv", 2),
                                                               ("case_b.csv", 3)]
@@ -97,7 +102,7 @@ def test_violations_in_every_file_are_collected_before_failing():
 def test_samples_are_capped_but_every_violation_is_counted():
   rows = [b.obs_row(f"country/C{i}", value=f"a{i}") for i in range(25)]
   result = b.run_csv(b.csv_file(*rows))
-  rule = _rules(result)["dc.obs.value_numeric"]
+  rule = _rules(result)["dc.obs.value"]
   assert (rule["checked"], rule["violations"]) == (25, 25)
   assert [s["row"] for s in rule["samples"]] == list(range(2, 22))
 
@@ -107,7 +112,7 @@ def test_missing_values_are_not_observations():
   result = b.run_csv(
       b.csv_file(b.obs_row(), b.obs_row(value=""), b.obs_row(value="n/a")))
   assert result.error is None
-  assert _rules(result)["dc.obs.value_numeric"]["checked"] == 1
+  assert _rules(result)["dc.obs.value"]["checked"] == 1
 
 
 def test_mcf_observations_are_validated():
@@ -117,10 +122,43 @@ def test_mcf_observations_are_validated():
                  variableMeasured="dcid:Count_Person",
                  observationAbout="dcid:country/USA",
                  value="1"))
-  rule = _rules(result)["dc.obs.required_props"]
+  rule = _rules(result)["dc.obs.observation_date"]
   assert rule["status"] == "FAILED"
   assert _samples(rule) == [("nodes.mcf", None, None, "missing observationDate")
                            ]
+
+
+def test_statistical_variables_are_validated():
+  result = b.run_mcf(
+      b.mcf_node("dcid:Count_Person",
+                 typeOf="dcs:StatisticalVariable",
+                 populationType="dcs:Person",
+                 statType="dcs:totalValue"))
+  b.assert_fails(result,
+                 "PreprocessorError",
+                 "Rule dc.sv.measured_property FAILED",
+                 handshake_error_types=("DATA_VALIDATION_FAILED",))
+  rules = _rules(result)
+  assert _samples(rules["dc.sv.measured_property"]) == [
+      ("nodes.mcf", None, None, "missing measuredProperty")
+  ]
+  [stat_type] = rules["dc.sv.stat_type"]["samples"]
+  assert stat_type["message"].startswith(
+      "statType 'totalValue' is not one of ['cumulativeValue',")
+
+
+def test_warnings_are_reported_but_do_not_fail_the_run():
+  """dc.sv.constraint_properties only warns: Count_Person has none."""
+  result = b.run_mcf(
+      b.mcf_node("dcid:Count_Person",
+                 typeOf="dcs:StatisticalVariable",
+                 populationType="dcs:Person",
+                 measuredProperty="dcs:count",
+                 statType="dcs:measuredValue"))
+  assert result.error is None
+  rule = _rules(result)["dc.sv.constraint_properties"]
+  assert (rule["severity"], rule["status"]) == ("WARNING", "FAILED")
+  assert result.output["ingestion_report"]["validation"]["passed"] is True
 
 
 def test_validate_only_validates_but_writes_no_jsonld():

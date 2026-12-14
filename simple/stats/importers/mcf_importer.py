@@ -118,6 +118,9 @@ class McfImporter(Importer):
 
     # Register all collected metadata nodes at the end
     if all_metadata_triples:
+      if self.validation:  # Provenance and Source nodes are validated too.
+        self.validation.observe(
+            triple_nodes(all_metadata_triples, self.input_file.path))
       import_folder = self.nodes.config.import_name(self.input_file)
       _register_metadata_nodes(all_metadata_triples, self.nodes, import_folder)
 

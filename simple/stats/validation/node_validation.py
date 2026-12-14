@@ -33,9 +33,10 @@ from stats import constants
 from stats.graph.data import strip_namespace
 from stats.graph.data import Triple
 
-# The rules every import is validated against.
-BUILTIN_CATALOG_PATH = os.path.join(os.path.dirname(__file__),
-                                    "builtin_rules.json")
+# The rules every import is validated against, in the node engine's JSON rule
+# language.
+BUILTIN_RULES_PATH = os.path.join(os.path.dirname(__file__),
+                                  "builtin_rules.json")
 
 STAT_VAR_OBSERVATION = "StatVarObservation"
 _TYPE_OF = "typeOf"
@@ -76,7 +77,7 @@ _OBSERVATION_PROPERTIES: dict[str,
 
 def load_engine() -> NodeEngine:
   """Compiles the built-in rules. Raises ConfigError if they are invalid."""
-  return NodeEngine.from_file(BUILTIN_CATALOG_PATH)
+  return NodeEngine.from_json(BUILTIN_RULES_PATH)
 
 
 def _cell_text(cell: object) -> str:

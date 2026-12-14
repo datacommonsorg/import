@@ -181,7 +181,7 @@ class JsonLdStreamWriter(GraphWriter):
     if observations_df.empty:
       return
     validate_variable_values(observations_df, input_file.path)
-    # Non-numeric values are reported by the dc.obs.value_numeric validation
+    # Non-numeric values are reported by the dc.obs.value validation
     # rule with every other violation, once all files are read (PROTOTYPE).
 
     import_name = self.config.import_name(input_file)

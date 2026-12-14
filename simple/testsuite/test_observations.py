@@ -166,11 +166,11 @@ def test_date(given, expect):
 
 
 def test_non_numeric_value_fails_validation():
-  """Reported by the dc.obs.value_numeric rule; see test_validation.py."""
+  """Reported by the dc.obs.value rule; see test_validation.py."""
   result = b.run_csv(b.csv_file(b.obs_row(value="lots")))
   b.assert_fails(result,
                  "PreprocessorError",
-                 "Rule dc.obs.value_numeric FAILED: 1 of 1 checked, e.g."
+                 "Rule dc.obs.value FAILED: 1 of 1 checked, e.g."
                  " value 'lots' is not a number (case.csv, row 2)",
                  handshake_error_types=("DATA_VALIDATION_FAILED",))
 

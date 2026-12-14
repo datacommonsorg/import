@@ -180,12 +180,12 @@ class ValidationSample(BaseModel):
 class ValidationRuleResult(BaseModel):
   """One entry in `validation.rules[]`."""
 
-  ruleId: str = Field(description="Rule ID, e.g. dc.obs.date_format")
-  validator: str = Field(description="Rule type, e.g. PROPERTY_CHECK")
+  ruleId: str = Field(description="Rule ID, e.g. dc.obs.observation_date")
+  description: str = Field(default="", description="What the rule requires")
   severity: str = Field(
       description="ERROR (blocks the run) or WARNING (reported only)")
   status: str = Field(description="PASSED, FAILED or NOT_VERIFIED")
-  checked: int = Field(default=0, description="Values or nodes checked")
+  checked: int = Field(default=0, description="(node, property) pairs checked")
   violations: int = Field(default=0, description="How many failed the rule")
   message: str = Field(default="", description="Explanation, if any")
   samples: list[ValidationSample] = Field(

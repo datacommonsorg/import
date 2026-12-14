@@ -151,11 +151,13 @@ NODES = [
          given=dict(typeOf="dcs:StatisticalVariable",
                     populationType="dcs:Trip",
                     measuredProperty="dcs:count",
+                    statType="dcs:measuredValue",
                     observationProperties="dcid:origin, dcid:destination"),
          expect=dict(
              types="StatisticalVariable",
              populationType=b.ref("Trip"),
              measuredProperty=b.ref("count"),
+             statType=b.ref("measuredValue"),
              observationProperties=[b.ref("origin"),
                                     b.ref("destination")])),
     Case("place with several types",
@@ -307,6 +309,11 @@ def test_value_of_65536_characters_fails():
 
 # Written by the Runner for import_subdir()'s provenance.mcf.
 _METADATA_TYPES = {"Provenance": 1, "Source": 1}
+# What the dc.sv.* validation rules require of a StatisticalVariable.
+_SV = dict(typeOf="dcs:StatisticalVariable",
+           populationType="dcs:Thing",
+           measuredProperty="dcs:count",
+           statType="dcs:measuredValue")
 
 
 def _report_provenance(result: b.Result) -> dict:
@@ -324,7 +331,7 @@ def test_report_counts_nodes_by_type():
   not counted.
   """
   schema = b.mcf(
-      b.mcf_node("dcid:Count_X", typeOf="dcs:StatisticalVariable"),
+      b.mcf_node("dcid:Count_X", **_SV),
       b.mcf_node("dcid:prop1", typeOf="dcs:Property"),
       b.mcf_node("dcid:region1", typeOf="dcs:City, dcs:AdministrativeArea2"),
       b.mcf_node("dcid:Count_X",
@@ -359,7 +366,7 @@ def test_report_counts_nodes_by_type():
 
 
 def test_report_counts_node_once_per_file():
-  node = b.mcf_node("dcid:Count_X", typeOf="dcs:StatisticalVariable")
+  node = b.mcf_node("dcid:Count_X", **_SV)
   result = b.run_dir(
       {
           **b.import_subdir("oecd"), "oecd/a.mcf": node,
@@ -381,7 +388,7 @@ def test_report_skips_untyped_nodes():
   result = b.run_dir(
       {
           **b.import_subdir("oecd"), "oecd/a.mcf":
-              b.mcf_node("dcid:Count_X", typeOf="dcs:StatisticalVariable"),
+              b.mcf_node("dcid:Count_X", **_SV),
           "oecd/b.mcf":
               b.mcf_node("dcid:Count_X", typeOf=None, description='"More"')
       },

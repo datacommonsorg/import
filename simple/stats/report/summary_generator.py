@@ -339,7 +339,7 @@ def _validation_summary(report: ValidationReport | None) -> Validation | None:
   return Validation(passed=report.passed,
                     rules=[
                         ValidationRuleResult(ruleId=r.rule_id,
-                                             validator=r.validator,
+                                             description=r.description,
                                              severity=r.severity.value,
                                              status=r.status.value,
                                              checked=r.checked,

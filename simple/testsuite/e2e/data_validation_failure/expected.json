@@ -1,12 +1,12 @@
 {
   "error": {
-    "message": "Data validation failed: Rule dc.obs.required_props FAILED: 1 of 20 checked, e.g. missing observationDate (data.csv, row 3); Rule dc.obs.date_format FAILED: 1 of 4 checked, e.g. observationDate '2022/13' is not an ISO-8601 date (data.csv, row 4); Rule dc.obs.value_numeric FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+    "message": "Data validation failed: Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3); Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
     "type": "PreprocessorError"
   },
   "handshake": {
     "errors": [
       {
-        "errorMessage": "Rule dc.obs.required_props FAILED: 1 of 20 checked, e.g. missing observationDate (data.csv, row 3)",
+        "errorMessage": "Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3)",
         "errorType": "DATA_VALIDATION_FAILED",
         "file": "data.csv",
         "problemColumns": [
@@ -14,15 +14,7 @@
         ]
       },
       {
-        "errorMessage": "Rule dc.obs.date_format FAILED: 1 of 4 checked, e.g. observationDate '2022/13' is not an ISO-8601 date (data.csv, row 4)",
-        "errorType": "DATA_VALIDATION_FAILED",
-        "file": "data.csv",
-        "problemColumns": [
-          "year"
-        ]
-      },
-      {
-        "errorMessage": "Rule dc.obs.value_numeric FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+        "errorMessage": "Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
         "errorType": "DATA_VALIDATION_FAILED",
         "file": "data.csv",
         "problemColumns": [
@@ -35,7 +27,7 @@
   "ingestion_report": {
     "errors": [
       {
-        "errorMessage": "Rule dc.obs.required_props FAILED: 1 of 20 checked, e.g. missing observationDate (data.csv, row 3)",
+        "errorMessage": "Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3)",
         "errorType": "DATA_VALIDATION_FAILED",
         "file": "data.csv",
         "problemColumns": [
@@ -43,15 +35,7 @@
         ]
       },
       {
-        "errorMessage": "Rule dc.obs.date_format FAILED: 1 of 4 checked, e.g. observationDate '2022/13' is not an ISO-8601 date (data.csv, row 4)",
-        "errorType": "DATA_VALIDATION_FAILED",
-        "file": "data.csv",
-        "problemColumns": [
-          "year"
-        ]
-      },
-      {
-        "errorMessage": "Rule dc.obs.value_numeric FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+        "errorMessage": "Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
         "errorType": "DATA_VALIDATION_FAILED",
         "file": "data.csv",
         "problemColumns": [
@@ -109,27 +93,47 @@
       "passed": false,
       "rules": [
         {
-          "checked": 20,
+          "checked": 7,
+          "description": "Every node has a type. Only warns: an MCF block may add properties to a node that another block or file types.",
           "message": "",
-          "ruleId": "dc.obs.required_props",
+          "ruleId": "dc.node.type",
+          "samples": [],
+          "severity": "WARNING",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation measures one variable, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.variable_measured",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation is about one entity, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.observation_about",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation has one ISO-8601 date: YYYY, YYYY-MM or YYYY-MM-DD.",
+          "message": "",
+          "ruleId": "dc.obs.observation_date",
           "samples": [
             {
               "column": "year",
               "file": "data.csv",
               "message": "missing observationDate",
               "row": 3
-            }
-          ],
-          "severity": "ERROR",
-          "status": "FAILED",
-          "validator": "PROPERTY_CHECK",
-          "violations": 1
-        },
-        {
-          "checked": 4,
-          "message": "",
-          "ruleId": "dc.obs.date_format",
-          "samples": [
+            },
             {
               "column": "year",
               "file": "data.csv",
@@ -139,13 +143,13 @@
           ],
           "severity": "ERROR",
           "status": "FAILED",
-          "validator": "PROPERTY_CHECK",
-          "violations": 1
+          "violations": 2
         },
         {
           "checked": 5,
+          "description": "Every observation has one numeric value.",
           "message": "",
-          "ruleId": "dc.obs.value_numeric",
+          "ruleId": "dc.obs.value",
           "samples": [
             {
               "column": "count",
@@ -156,8 +160,67 @@
           ],
           "severity": "ERROR",
           "status": "FAILED",
-          "validator": "PROPERTY_CHECK",
           "violations": 1
+        },
+        {
+          "checked": 20,
+          "description": "Optional observation properties, when given, are single and well formed.",
+          "message": "",
+          "ruleId": "dc.obs.optional_properties",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one population type.",
+          "message": "",
+          "ruleId": "dc.sv.population_type",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one measured property.",
+          "message": "",
+          "ruleId": "dc.sv.measured_property",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one known stat type.",
+          "message": "",
+          "ruleId": "dc.sv.stat_type",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Advisory: statistical variables list their constraintProperties. Unconstrained variables (e.g. Count_Person) have none, so this only warns.",
+          "message": "",
+          "ruleId": "dc.sv.constraint_properties",
+          "samples": [],
+          "severity": "WARNING",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "description": "A provenance's source is a single reference, and its URL a single http(s) URL. (That the source is given and defined is checked with the import's metadata.)",
+          "message": "",
+          "ruleId": "dc.provenance.source",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
         }
       ]
     }
