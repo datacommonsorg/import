@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# #### Python runtime. ####
-FROM python:3.11.18-slim AS runner
-
-ARG ENV
-ENV ENV=${ENV}
+# #### Stage 1: Build Python 3.11 environment and stage runtime libs. ####
+FROM python:3.11-slim-trixie AS builder
 
 WORKDIR /workspace
 
-# Apply security patches for OS base packages (OpenSSL, Perl, glibc, pcre2, etc.)
+# Apply security patches for OS packages we stage into the runtime image.
+# Pass --build-arg OS_PATCH_DATE=YYYY-MM-DD in CI to avoid reusing stale apt layers.
+ARG OS_PATCH_DATE=""
 RUN apt-get update && apt-get upgrade -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -34,7 +33,24 @@ ARG PIP_ROOT_USER_ACTION=ignore
 
 RUN pip3 install -r ./import/simple/requirements.txt \
     && pip3 uninstall -y pip setuptools wheel \
-    && rm -rf /usr/local/lib/python3.*/ensurepip/_bundled
+    && rm -rf /usr/local/lib/python3.*/ensurepip/_bundled \
+    && cp -a /usr/lib/*-linux-gnu/libz.so.1* \
+             /usr/lib/*-linux-gnu/libffi.so.8* \
+             /usr/lib/*-linux-gnu/liblzma.so.5* \
+             /usr/local/lib/
+
+# #### Stage 2: Minimal distroless runtime (no shell, dpkg, coreutils, ncurses). ####
+FROM gcr.io/distroless/cc-debian13 AS runner
+
+ARG ENV
+ENV ENV=${ENV}
+ENV LD_LIBRARY_PATH="/usr/local/lib"
+ENV PYTHONPATH="/workspace/import/simple"
+ENV PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /workspace
+
+COPY --from=builder /usr/local /usr/local
 
 # Copy only the packages the preprocessor runs (stats.main imports stats, util
 # and kg_util). New directories under simple/ stay out of the image unless they
@@ -43,31 +59,10 @@ COPY stats/ ./import/simple/stats/
 COPY util/ ./import/simple/util/
 COPY kg_util/ ./import/simple/kg_util/
 
-# Copy executable script.
-COPY run.sh .
+# Copy Python entrypoint (distroless has no shell).
+COPY run.py .
 
-# Make script executable.
-RUN chmod +x run.sh
+# Verify Python stdlib C extensions and preprocessor imports work in distroless.
+RUN ["/usr/local/bin/python3", "-c", "import ssl, zlib, ctypes, xml.parsers.expat, lzma, numpy, pandas, pydantic, google.cloud.storage, stats.main, stats.runner"]
 
-# TODO(b/583773160): Switch the runtime image to distroless, which doesn't ship
-# these packages, and replace run.sh with a Python entrypoint (distroless has no
-# shell).
-# Remove unused Debian packages from the base image, they bring in vulnerabilities.
-RUN dpkg --purge --force-all \
-        apt libapt-pkg7.0 \
-        bsdutils libblkid1 liblastlog2-2 libmount1 libsmartcols1 libuuid1 login mount util-linux \
-        diffutils \
-        libacl1 \
-        libattr1 \
-        libbz2-1.0 \
-        libncursesw6 ncurses-base ncurses-bin \
-        libpam-modules libpam-modules-bin libpam-runtime libpam0g \
-        libsqlite3-0 \
-        libsystemd0 libudev1 \
-        login.defs passwd \
-        tar \
-    && dpkg --purge --force-all perl-base \
-    && PYTHONPATH=/workspace/import/simple python3 -c "import stats.main, stats.runner"
-
-# Set the entrypoint to force bash execution
-ENTRYPOINT ["/bin/bash", "./run.sh"]
+ENTRYPOINT ["/usr/local/bin/python3", "/workspace/run.py"]
