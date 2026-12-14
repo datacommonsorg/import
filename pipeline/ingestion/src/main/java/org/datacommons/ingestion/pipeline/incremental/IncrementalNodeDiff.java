@@ -19,12 +19,12 @@ import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import java.util.List;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
 import org.apache.beam.sdk.transforms.join.KeyedPCollectionTuple;
@@ -98,11 +98,25 @@ public final class IncrementalNodeDiff {
                       }
                     }));
 
-    PCollection<Mutation> writes =
+    PCollection<MutationGroup> writes =
         diffNodes(importName, spannerClient, newNodes, oldNodes)
-            .apply("ReshuffleNodeWrites-" + importName, Reshuffle.viaRandomKey());
+            .apply(
+                "KeyNodeWrites-" + importName,
+                ParDo.of(
+                    new DoFn<Mutation, KV<String, MutationGroup>>() {
+                      @ProcessElement
+                      public void processElement(
+                          @Element Mutation m, OutputReceiver<KV<String, MutationGroup>> out) {
+                        String subjectId = m.asMap().get(NodeRecord.COL_SUBJECT_ID).getString();
+                        out.output(
+                            KV.of(
+                                SpannerKeyRangePartition.nodePk(subjectId),
+                                MutationGroup.create(m)));
+                      }
+                    }))
+            .apply("PartitionNodeWrites-" + importName, SpannerKeyRangePartition.forNode());
 
-    return spannerClient.writeMutations(
+    return spannerClient.writeMutationGroups(
         pipeline, "WriteIncrementalNodes-" + importName, writes);
   }
 

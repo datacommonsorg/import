@@ -38,7 +38,6 @@ import org.apache.beam.sdk.transforms.BatchElements;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.Flatten;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
@@ -91,9 +90,10 @@ public final class IncrementalTimeSeriesDiff {
   private static final TupleTag<ExistingTimeSeriesMeta> OLD_META_TAG =
       new TupleTag<ExistingTimeSeriesMeta>() {};
 
-  public static final TupleTag<MutationGroup> MUTATION_GROUP_TAG =
-      new TupleTag<MutationGroup>() {};
-  public static final TupleTag<MutationGroup> OVERFLOW_OBS_TAG = new TupleTag<MutationGroup>() {};
+  public static final TupleTag<KV<String, MutationGroup>> MUTATION_GROUP_TAG =
+      new TupleTag<KV<String, MutationGroup>>() {};
+  public static final TupleTag<KV<String, MutationGroup>> OVERFLOW_OBS_TAG =
+      new TupleTag<KV<String, MutationGroup>>() {};
   public static final TupleTag<NewTimeSeriesBundle> REVISED_SERIES_TAG =
       new TupleTag<NewTimeSeriesBundle>() {};
 
@@ -240,7 +240,7 @@ public final class IncrementalTimeSeriesDiff {
             .withMinBatchSize(1)
             .withMaxBatchSize(REVISED_OBS_READ_BATCH_SIZE)
             .build();
-    PCollection<MutationGroup> revisedMutationGroups =
+    PCollection<KV<String, MutationGroup>> revisedMutationGroups =
         classified
             .get(REVISED_SERIES_TAG)
             .apply("BatchRevisedSeries-" + importName, BatchElements.withConfig(batchConfig))
@@ -249,13 +249,15 @@ public final class IncrementalTimeSeriesDiff {
                 ParDo.of(new DiffRevisedSeriesFn(importName, spannerClient)));
 
     // Unified MutationGroup stream for NEW, APPEND_ONLY, REVISED, and DELETED series.
-    // Reshuffle breaks fusion between CoGroupByKey and SpannerIO's GatherSortCreateBatches
-    // so writes dynamically load-balance across all workers without bundle stragglers.
+    // Partition by contiguous Spanner PK range buckets and sort each bucket in PK order so
+    // SpannerIO's GatherSortCreateBatches packs 2,000-row / 1 MiB single-split commits.
     PCollection<MutationGroup> allMutationGroups =
         PCollectionList.of(classified.get(MUTATION_GROUP_TAG))
             .and(revisedMutationGroups)
             .apply("FlattenTimeSeriesMutationGroups-" + importName, Flatten.pCollections())
-            .apply("ReshuffleTimeSeriesWrites-" + importName, Reshuffle.viaRandomKey());
+            .apply(
+                "PartitionTimeSeriesWrites-" + importName,
+                SpannerKeyRangePartition.forTimeSeries());
 
     SpannerWriteResult writtenAll =
         spannerClient.writeMutationGroups(
@@ -266,7 +268,9 @@ public final class IncrementalTimeSeriesDiff {
         classified
             .get(OVERFLOW_OBS_TAG)
             .apply("OverflowObsWaitOnTs-" + importName, Wait.on(writtenAll.getOutput()))
-            .apply("ReshuffleOverflowObsWrites-" + importName, Reshuffle.viaRandomKey());
+            .apply(
+                "PartitionOverflowObsWrites-" + importName,
+                SpannerKeyRangePartition.forTimeSeries());
     spannerClient.writeMutationGroups(
         pipeline, "WriteOverflowObservations-" + importName, overflowObsGroups);
   }
@@ -363,7 +367,7 @@ public final class IncrementalTimeSeriesDiff {
   }
 
   private static final class ClassifyTimeSeriesFn
-      extends DoFn<KV<String, CoGbkResult>, MutationGroup> {
+      extends DoFn<KV<String, CoGbkResult>, KV<String, MutationGroup>> {
     private final SpannerClient spannerClient;
     private final Counter unchangedCounter;
     private final Counter appendOnlyCounter;
@@ -415,13 +419,23 @@ public final class IncrementalTimeSeriesDiff {
                   existing.getEntity1(),
                   existing.getExtraEntitiesId(),
                   existing.getFacetId());
-          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(Mutation.delete(tsTable, pk)));
+          String pkStr =
+              SpannerKeyRangePartition.timeSeriesPk(
+                  existing.getVariableMeasured(),
+                  existing.getEntity1(),
+                  existing.getExtraEntitiesId(),
+                  existing.getFacetId());
+          out.get(MUTATION_GROUP_TAG)
+              .output(KV.of(pkStr, MutationGroup.create(Mutation.delete(tsTable, pk))));
         }
         return;
       }
 
       TimeSeriesRecord rec = incoming.getRecord();
       List<DateValue> sortedObs = incoming.getSortedObservations();
+      String pkStr =
+          SpannerKeyRangePartition.timeSeriesPk(
+              rec.variableMeasured(), incoming.getEntity1(), rec.extraEntitiesId(), rec.facetId());
 
       // Case 4: Brand-new series — co-locate parent TimeSeries + interleaved Observations
       if (existing == null) {
@@ -434,22 +448,27 @@ public final class IncrementalTimeSeriesDiff {
           obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
         }
         if (obsMutations.isEmpty()) {
-          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation));
+          out.get(MUTATION_GROUP_TAG).output(KV.of(pkStr, MutationGroup.create(tsMutation)));
         } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
-          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation, obsMutations));
+          out.get(MUTATION_GROUP_TAG)
+              .output(KV.of(pkStr, MutationGroup.create(tsMutation, obsMutations)));
         } else {
           out.get(MUTATION_GROUP_TAG)
               .output(
-                  MutationGroup.create(
-                      tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP)));
+                  KV.of(
+                      pkStr,
+                      MutationGroup.create(
+                          tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP))));
           for (int start = MAX_OBS_PER_MUTATION_GROUP;
               start < obsMutations.size();
               start += MAX_OBS_PER_MUTATION_GROUP) {
             int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
             out.get(OVERFLOW_OBS_TAG)
                 .output(
-                    MutationGroup.create(
-                        obsMutations.get(start), obsMutations.subList(start + 1, end)));
+                    KV.of(
+                        pkStr,
+                        MutationGroup.create(
+                            obsMutations.get(start), obsMutations.subList(start + 1, end))));
           }
         }
         return;
@@ -476,22 +495,27 @@ public final class IncrementalTimeSeriesDiff {
           obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
         }
         if (obsMutations.isEmpty()) {
-          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation));
+          out.get(MUTATION_GROUP_TAG).output(KV.of(pkStr, MutationGroup.create(tsMutation)));
         } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
-          out.get(MUTATION_GROUP_TAG).output(MutationGroup.create(tsMutation, obsMutations));
+          out.get(MUTATION_GROUP_TAG)
+              .output(KV.of(pkStr, MutationGroup.create(tsMutation, obsMutations)));
         } else {
           out.get(MUTATION_GROUP_TAG)
               .output(
-                  MutationGroup.create(
-                      tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP)));
+                  KV.of(
+                      pkStr,
+                      MutationGroup.create(
+                          tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP))));
           for (int start = MAX_OBS_PER_MUTATION_GROUP;
               start < obsMutations.size();
               start += MAX_OBS_PER_MUTATION_GROUP) {
             int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
             out.get(MUTATION_GROUP_TAG)
                 .output(
-                    MutationGroup.create(
-                        obsMutations.get(start), obsMutations.subList(start + 1, end)));
+                    KV.of(
+                        pkStr,
+                        MutationGroup.create(
+                            obsMutations.get(start), obsMutations.subList(start + 1, end))));
           }
         }
         return;
@@ -509,7 +533,7 @@ public final class IncrementalTimeSeriesDiff {
    * only changed/added/removed dates.
    */
   private static final class DiffRevisedSeriesFn
-      extends DoFn<List<NewTimeSeriesBundle>, MutationGroup> {
+      extends DoFn<List<NewTimeSeriesBundle>, KV<String, MutationGroup>> {
     private final SpannerClient spannerClient;
     private final Counter prefixReadBatchesCounter;
     private final Counter obsWrittenCounter;
@@ -543,7 +567,8 @@ public final class IncrementalTimeSeriesDiff {
 
     @ProcessElement
     public void processElement(
-        @Element List<NewTimeSeriesBundle> batch, OutputReceiver<MutationGroup> out) {
+        @Element List<NewTimeSeriesBundle> batch,
+        OutputReceiver<KV<String, MutationGroup>> out) {
       List<NewTimeSeriesBundle> bundles = new ArrayList<>();
       KeySet.Builder keySetBuilder = KeySet.newBuilder();
       for (NewTimeSeriesBundle b : batch) {
@@ -586,11 +611,15 @@ public final class IncrementalTimeSeriesDiff {
       }
 
       for (NewTimeSeriesBundle b : bundles) {
+        TimeSeriesRecord r = b.getRecord();
+        String pkStr =
+            SpannerKeyRangePartition.timeSeriesPk(
+                r.variableMeasured(), b.getEntity1(), r.extraEntitiesId(), r.facetId());
         Map<String, String> oldDates = existingBySeries.getOrDefault(b.compositeKey(), Map.of());
         for (MutationGroup group :
             buildRevisedMutationGroups(
                 tsTable, obsTable, b, oldDates, obsWrittenCounter, obsDeletedCounter)) {
-          out.output(group);
+          out.output(KV.of(pkStr, group));
         }
       }
     }

@@ -18,12 +18,15 @@ import com.google.cloud.spanner.Key;
 import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
+import com.google.cloud.spanner.Value;
+import java.util.Iterator;
+import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.metrics.Counter;
 import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.ParDo;
-import org.apache.beam.sdk.transforms.Reshuffle;
 import org.apache.beam.sdk.transforms.Wait;
 import org.apache.beam.sdk.transforms.join.CoGbkResult;
 import org.apache.beam.sdk.transforms.join.CoGroupByKey;
@@ -104,16 +107,45 @@ public final class IncrementalEdgeDiff {
 
     PCollectionTuple diff = diffEdges(importName, spannerClient, newEdges, oldEdges);
 
-    PCollection<Mutation> writes =
+    PCollection<MutationGroup> writes =
         diff.get(WRITE_EDGE_TAG)
             .apply("IncrementalEdgesWaitOnNodes-" + importName, Wait.on(writtenNodesWait))
-            .apply("ReshuffleEdgeWrites-" + importName, Reshuffle.viaRandomKey());
-    spannerClient.writeMutations(pipeline, "WriteIncrementalEdges-" + importName, writes);
+            .apply("KeyEdgeWrites-" + importName, ParDo.of(new KeyEdgeMutationFn()))
+            .apply("PartitionEdgeWrites-" + importName, SpannerKeyRangePartition.forEdge());
+    spannerClient.writeMutationGroups(pipeline, "WriteIncrementalEdges-" + importName, writes);
 
-    PCollection<Mutation> deletes =
+    PCollection<MutationGroup> deletes =
         diff.get(DELETE_EDGE_TAG)
-            .apply("ReshuffleEdgeDeletes-" + importName, Reshuffle.viaRandomKey());
-    spannerClient.writeMutations(pipeline, "DeleteIncrementalEdges-" + importName, deletes);
+            .apply("KeyEdgeDeletes-" + importName, ParDo.of(new KeyEdgeMutationFn()))
+            .apply("PartitionEdgeDeletes-" + importName, SpannerKeyRangePartition.forEdge());
+    spannerClient.writeMutationGroups(pipeline, "DeleteIncrementalEdges-" + importName, deletes);
+  }
+
+  private static final class KeyEdgeMutationFn
+      extends DoFn<Mutation, KV<String, MutationGroup>> {
+    @ProcessElement
+    public void processElement(
+        @Element Mutation m, OutputReceiver<KV<String, MutationGroup>> out) {
+      String pk;
+      if (m.getOperation() == Mutation.Op.DELETE) {
+        com.google.cloud.spanner.Key k = m.getKeySet().getKeys().iterator().next();
+        Iterator<Object> parts = k.getParts().iterator();
+        String s = parts.hasNext() ? String.valueOf(parts.next()) : "";
+        String p = parts.hasNext() ? String.valueOf(parts.next()) : "";
+        String o = parts.hasNext() ? String.valueOf(parts.next()) : "";
+        String prov = parts.hasNext() ? String.valueOf(parts.next()) : "";
+        pk = SpannerKeyRangePartition.edgePk(s, p, o, prov);
+      } else {
+        Map<String, Value> map = m.asMap();
+        pk =
+            SpannerKeyRangePartition.edgePk(
+                SpannerClient.getMutationValue(map, EdgeRecord.COL_SUBJECT_ID),
+                SpannerClient.getMutationValue(map, EdgeRecord.COL_PREDICATE),
+                SpannerClient.getMutationValue(map, EdgeRecord.COL_OBJECT_ID),
+                SpannerClient.getMutationValue(map, EdgeRecord.COL_PROVENANCE));
+      }
+      out.output(KV.of(pk, MutationGroup.create(m)));
+    }
   }
 
   /** Package-private for unit testing without Spanner I/O. */

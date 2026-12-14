@@ -213,15 +213,22 @@ public class IncrementalDiffTest {
             groups -> {
               Map<String, Integer> upsertAttachedByVar = new HashMap<>();
               int deleteGroups = 0;
-              for (MutationGroup g : groups) {
+              for (KV<String, MutationGroup> kv : groups) {
+                MutationGroup g = kv.getValue();
                 Mutation primary = g.primary();
                 assertEquals("TimeSeries", primary.getTable());
                 if (primary.getOperation() == Mutation.Op.DELETE) {
                   deleteGroups++;
                   assertTrue(g.attached().isEmpty());
+                  assertEquals(
+                      SpannerKeyRangePartition.timeSeriesPk("V_DELETED", "geoId/06", "", "f1"),
+                      kv.getKey());
                 } else {
                   assertEquals(Mutation.Op.INSERT_OR_UPDATE, primary.getOperation());
                   String var = primary.asMap().get("variable_measured").getString();
+                  assertEquals(
+                      SpannerKeyRangePartition.timeSeriesPk(var, "geoId/06", "", "f1"),
+                      kv.getKey());
                   for (Mutation child : g.attached()) {
                     assertEquals("Observation", child.getTable());
                     assertEquals(Mutation.Op.INSERT_OR_UPDATE, child.getOperation());
@@ -285,8 +292,9 @@ public class IncrementalDiffTest {
         .satisfies(
             groups -> {
               int count = 0;
-              for (MutationGroup g : groups) {
+              for (KV<String, MutationGroup> kv : groups) {
                 count++;
+                MutationGroup g = kv.getValue();
                 assertEquals("TimeSeries", g.primary().getTable());
                 assertEquals(
                     IncrementalTimeSeriesDiff.MAX_OBS_PER_MUTATION_GROUP, g.attached().size());
@@ -299,7 +307,8 @@ public class IncrementalDiffTest {
         .satisfies(
             groups -> {
               int totalOverflowMutations = 0;
-              for (MutationGroup g : groups) {
+              for (KV<String, MutationGroup> kv : groups) {
+                MutationGroup g = kv.getValue();
                 assertEquals("Observation", g.primary().getTable());
                 totalOverflowMutations += 1 + g.attached().size();
               }
@@ -486,6 +495,124 @@ public class IncrementalDiffTest {
                 assertEquals(Mutation.Op.DELETE, m.getOperation());
               }
               assertEquals(1, count);
+              return null;
+            });
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void prefixBucket_groupsContiguousRangesAndPreservesShortIds() {
+    assertEquals("", SpannerKeyRangePartition.prefixBucket(null));
+    assertEquals("", SpannerKeyRangePartition.prefixBucket(""));
+    assertEquals("geoId/06", SpannerKeyRangePartition.prefixBucket("geoId/06"));
+    assertEquals("s1", SpannerKeyRangePartition.prefixBucket("s1"));
+    assertEquals("country", SpannerKeyRangePartition.prefixBucket("country/USA"));
+    assertEquals("benchEntity/1234", SpannerKeyRangePartition.prefixBucket("benchEntity/12340000"));
+    assertEquals("benchEntity/1234", SpannerKeyRangePartition.prefixBucket("benchEntity/12349999"));
+    assertEquals("megaPlace/1234", SpannerKeyRangePartition.prefixBucket("megaPlace/12345678"));
+
+    // Edge bucket uses leading subject_id column
+    String edgePk = SpannerKeyRangePartition.edgePk("benchEntity/12345678", "typeOf", "Place", "p");
+    assertEquals("benchEntity/1234", SpannerKeyRangePartition.edgeBucket(edgePk));
+
+    // TimeSeries bucket uses (variable_measured, prefixBucket(entity1))
+    String tsPk =
+        SpannerKeyRangePartition.timeSeriesPk("Count_Person", "benchEntity/12345678", "", "f1");
+    assertEquals(
+        "Count_Person" + SpannerKeyRangePartition.KEY_SEP + "benchEntity/1234",
+        SpannerKeyRangePartition.timeSeriesBucket(tsPk));
+  }
+
+  @Test
+  public void spannerKeyRangePartition_sortsPerBucketAndPreservesAllElements() {
+    // 1. Verify exact in-bucket PK sorting (including chunked sorting for oversized buckets)
+    List<String> unsortedEntities =
+        List.of(
+            "benchEntity/12340009",
+            "benchEntity/12340001",
+            "benchEntity/12340005",
+            "benchEntity/12340002",
+            "benchEntity/12340008");
+    List<KV<String, MutationGroup>> bucketItems = new ArrayList<>();
+    for (String entity : unsortedEntities) {
+      Mutation m =
+          Mutation.newInsertOrUpdateBuilder("Node").set("subject_id").to(entity).build();
+      bucketItems.add(
+          KV.of(SpannerKeyRangePartition.nodePk(entity), MutationGroup.create(m)));
+    }
+
+    List<String> sortedIds = new ArrayList<>();
+    SpannerKeyRangePartition.sortAndEmitBucket(
+        bucketItems,
+        SpannerKeyRangePartition.DEFAULT_MAX_SORT_CHUNK_SIZE,
+        g -> sortedIds.add(g.primary().asMap().get("subject_id").getString()));
+    assertEquals(
+        List.of(
+            "benchEntity/12340001",
+            "benchEntity/12340002",
+            "benchEntity/12340005",
+            "benchEntity/12340008",
+            "benchEntity/12340009"),
+        sortedIds);
+
+    // Chunked sort (chunk size 3): first 3 sorted, then remaining 2 sorted, all 5 preserved
+    List<String> chunkedIds = new ArrayList<>();
+    SpannerKeyRangePartition.sortAndEmitBucket(
+        bucketItems, 3, g -> chunkedIds.add(g.primary().asMap().get("subject_id").getString()));
+    assertEquals(
+        List.of(
+            "benchEntity/12340001",
+            "benchEntity/12340005",
+            "benchEntity/12340009",
+            "benchEntity/12340002",
+            "benchEntity/12340008"),
+        chunkedIds);
+
+    // 2. End-to-end Beam pipeline test across multiple TimeSeries buckets
+    List<KV<String, MutationGroup>> tsInputs = new ArrayList<>();
+    Set<String> expectedPks = new HashSet<>();
+    for (String var : List.of("VarA", "VarB")) {
+      for (String ent :
+          List.of("benchEntity/12340003", "benchEntity/12340001", "benchEntity/56780002")) {
+        String pk = SpannerKeyRangePartition.timeSeriesPk(var, ent, "", "f1");
+        expectedPks.add(pk);
+        Mutation m =
+            Mutation.newInsertOrUpdateBuilder("TimeSeries")
+                .set("variable_measured")
+                .to(var)
+                .set("extra_entities_id")
+                .to("")
+                .set("facet_id")
+                .to("f1")
+                .set("entities")
+                .to("{\"entity1\":\"" + ent + "\"}")
+                .build();
+        tsInputs.add(KV.of(pk, MutationGroup.create(m)));
+      }
+    }
+
+    PCollection<MutationGroup> partitioned =
+        pipeline
+            .apply(
+                "CreateTsInputs",
+                Create.of(tsInputs)
+                    .withCoder(
+                        KvCoder.of(
+                            StringUtf8Coder.of(), SerializableCoder.of(MutationGroup.class))))
+            .apply("PartitionTs", SpannerKeyRangePartition.forTimeSeries());
+
+    PAssert.that(partitioned)
+        .satisfies(
+            groups -> {
+              Set<String> seen = new HashSet<>();
+              for (MutationGroup g : groups) {
+                String var = g.primary().asMap().get("variable_measured").getString();
+                String entities = g.primary().asMap().get("entities").getString();
+                String ent = entities.replace("{\"entity1\":\"", "").replace("\"}", "");
+                seen.add(SpannerKeyRangePartition.timeSeriesPk(var, ent, "", "f1"));
+              }
+              assertEquals(expectedPks, seen);
               return null;
             });
 
