@@ -26,7 +26,6 @@ from stats import constants
 from stats.config.config import Config
 from stats.graph.data import ImportType
 from stats.graph.data import Triple
-from stats.graph.data import validate_numeric_values
 from stats.graph.data import validate_variable_values
 from stats.writer.graph_writer import GraphWriter
 from stats.writer.jsonld_serializer import build_node_shard
@@ -182,7 +181,8 @@ class JsonLdStreamWriter(GraphWriter):
     if observations_df.empty:
       return
     validate_variable_values(observations_df, input_file.path)
-    validate_numeric_values(observations_df, input_file.path)
+    # Non-numeric values are reported by the dc.obs.value_numeric validation
+    # rule with every other violation, once all files are read (PROTOTYPE).
 
     import_name = self.config.import_name(input_file)
     self._processed_imports.add(import_name)

@@ -1,0 +1,6 @@
+place,variable,year,count
+country/USA,Count_Person,2020,331000000
+country/USA,Count_Person,,332000000
+country/USA,Count_Person,2022/13,333000000
+country/CAN,Count_Person,2021,lots
+country/CAN,Count_Person,2022,38900000

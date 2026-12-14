@@ -22,6 +22,7 @@ from stats.graph.util import is_uri_or_namespace
 from stats.importers.file_split import FilePart
 from stats.importers.importer import count_nodes_from_triples
 from stats.importers.importer import Importer
+from stats.validation.node_validation import triple_nodes
 from stats.writer.graph_writer import GraphWriter
 from util.filesystem import File
 
@@ -108,19 +109,25 @@ class McfImporter(Importer):
       # Only flush at subject boundaries to prevent splitting a subject's triples
       if chunk and triple.subject_id != chunk[-1].subject_id and len(
           chunk) >= 10000:
-        self.counts = self.counts.add(count_nodes_from_triples(chunk, seen))
-        self.graph_writer.write_triples(chunk, self.input_file)
+        self._write_chunk(chunk, seen)
         chunk = []
       chunk.append(triple)
 
     if chunk:
-      self.counts = self.counts.add(count_nodes_from_triples(chunk, seen))
-      self.graph_writer.write_triples(chunk, self.input_file)
+      self._write_chunk(chunk, seen)
 
     # Register all collected metadata nodes at the end
     if all_metadata_triples:
       import_folder = self.nodes.config.import_name(self.input_file)
       _register_metadata_nodes(all_metadata_triples, self.nodes, import_folder)
+
+  def _write_chunk(self, chunk: list[Triple], seen: set[tuple[str,
+                                                              str]]) -> None:
+    """Counts, validates and writes a chunk of triples."""
+    self.counts = self.counts.add(count_nodes_from_triples(chunk, seen))
+    if self.validation:
+      self.validation.observe(triple_nodes(chunk, self.input_file.path))
+    self.graph_writer.write_triples(chunk, self.input_file)
 
 
 def _to_triple(parser_triple: list[str], local2dcid: dict[str, str]) -> Triple:

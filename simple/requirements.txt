@@ -5,6 +5,11 @@ charset-normalizer==3.2.0
 google-auth>=2.0.0
 google-cloud-storage==2.11.0
 idna==3.20
+# PROTOTYPE: the node-level validation engine (datacommonsorg/data
+# tools/import_validation/nodes), pinned to a commit of gmechali/data until the
+# data PR (datacommonsorg/data#2549) lands; then this points at
+# datacommonsorg/data.
+import-validation @ https://github.com/gmechali/data/archive/abb16ec0c4b82efaddf2ddf1c24cbdbbe81cdf6d.tar.gz#subdirectory=tools/import_validation
 importlib-metadata==6.8.0
 numpy==1.25.2
 pandas==2.1.0

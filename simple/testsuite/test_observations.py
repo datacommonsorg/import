@@ -165,25 +165,14 @@ def test_date(given, expect):
   b.assert_records(result.observations, [b.obs(date=expect)])
 
 
-def test_non_numeric_value_fails():
+def test_non_numeric_value_fails_validation():
+  """Reported by the dc.obs.value_numeric rule; see test_validation.py."""
   result = b.run_csv(b.csv_file(b.obs_row(value="lots")))
-  b.assert_fails(
-      result, "PreprocessorError",
-      "Invalid non-numeric value(s) found in observation values of file"
-      " 'case.csv': ['lots']. If these represent missing values, leave the"
-      " cells empty or use one of: ['-', 'nil', 'n/a', 'na', 'none', 'null',"
-      " '<na>'].")
-
-
-def test_non_numeric_values_are_listed_ten_at_most():
-  result = b.run_csv(
-      b.csv_file(
-          *[b.obs_row(f"country/C{i}", value=f"a{i}") for i in range(1, 13)]))
-  listed = ", ".join(f"'a{i}'" for i in range(1, 11))
-  b.assert_fails(
-      result, "PreprocessorError",
-      f"Invalid non-numeric value(s) found in observation values of file"
-      f" 'case.csv': [{listed}]. If these represent missing values")
+  b.assert_fails(result,
+                 "PreprocessorError",
+                 "Rule dc.obs.value_numeric FAILED: 1 of 1 checked, e.g."
+                 " value 'lots' is not a number (case.csv, row 2)",
+                 handshake_error_types=("DATA_VALIDATION_FAILED",))
 
 
 # --- Observation ids ----------------------------------------------------------
@@ -771,7 +760,7 @@ def test_report_counts_each_file_under_its_configured_provenance():
 
 def test_report_lists_each_failed_file_under_its_provenance():
   """Every file that fails to import is reported under its own provenance."""
-  files = b.import_subdir("oecd", b.csv_file(b.obs_row(value="abc")))
+  files = b.import_subdir("oecd", b.csv_file(b.obs_row(variable="")))
   config = json.loads(files["oecd/config.json"])
   config["inputFiles"].append({
       "pattern": "other.csv",
@@ -786,7 +775,7 @@ def test_report_lists_each_failed_file_under_its_provenance():
                      typeOf="dcs:Provenance",
                      source=f"dcid:{b.SOURCE}"),
       "oecd/other.csv":
-          b.csv_file(b.obs_row(value="xyz")),
+          b.csv_file(b.obs_row(variable="")),
   })
   result = b.run_dir(files, runner_kwargs={"import_names": ["oecd"]})
 

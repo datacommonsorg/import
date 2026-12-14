@@ -24,6 +24,7 @@ from dataclasses import field
 import logging
 import os
 
+from import_validation.nodes import ValidationReport
 from stats import constants
 from stats.graph.data import FileValidationError
 from stats.report.model.summary import DateRange
@@ -38,6 +39,9 @@ from stats.report.model.summary import Provenance
 from stats.report.model.summary import ReportError
 from stats.report.model.summary import RunMode
 from stats.report.model.summary import RunStatus
+from stats.report.model.summary import Validation
+from stats.report.model.summary import ValidationRuleResult
+from stats.report.model.summary import ValidationSample
 from util.filesystem import Dir
 from util.filesystem import File
 from util.filesystem import join_path
@@ -73,7 +77,8 @@ class SummaryGenerator:
   Runner calls, in order: set_execution_metadata(), record_input_file() per
   matched file, add_file_summary() per imported file,
   add_runner_node_counts() for the nodes it writes itself after worker results
-  are merged, record_failure() on failure, and, at the end of the run on
+  are merged, set_validation() once validation is finalized, record_failure()
+  on failure, and, at the end of the run on
   success or failure, add_folders(), set_provenance_data() and write_to_json().
 
   Worker processes can't update this object, so each returns its counts in an
@@ -105,6 +110,8 @@ class SummaryGenerator:
     self._folders: dict[str, _FolderStats] = defaultdict(_FolderStats)
     # Errors that failed the run and belong to no recorded input file.
     self._run_errors: list[ReportError] = []
+    # The node-level validation report, once finalized.
+    self._validation: ValidationReport | None = None
 
   def set_execution_metadata(self, start_time: str, output_dir: Dir) -> None:
     """Sets run metadata known at the start of the run.
@@ -215,6 +222,14 @@ class SummaryGenerator:
     self._folders[folder].errors_by_provenance[provenance_id].append(
         report_error)
 
+  def set_validation(self, report: ValidationReport) -> None:
+    """Records the node-level validation report.
+
+    It is summarized in the ingestion report's `validation` block and written
+    in full as validation_output.json next to it.
+    """
+    self._validation = report
+
   def build_report(self, status: RunStatus, end_time: str) -> IngestionReport:
     """Builds the report models from the recorded facts.
 
@@ -245,7 +260,8 @@ class SummaryGenerator:
 
     return IngestionReport(run=metadata,
                            folders=folders,
-                           errors=self._run_errors)
+                           errors=self._run_errors,
+                           validation=_validation_summary(self._validation))
 
   def _build_folder(self, name: str, stats: _FolderStats) -> Folder:
     """Returns the report entry for one folder."""
@@ -291,7 +307,8 @@ class SummaryGenerator:
     """Builds the report and writes it as ingestion_report.json.
 
     The report is written under the output dir passed to
-    set_execution_metadata(), in preprocessor_reports/<workflowExecutionId>/.
+    set_execution_metadata(), in preprocessor_reports/<workflowExecutionId>/,
+    with validation_output.json next to it if validation was finalized.
     Never raises: the report must never change the outcome of a run.
 
     Args:
@@ -306,10 +323,38 @@ class SummaryGenerator:
       report_dir = self._output_dir.open_dir(self._report_dir_name())
       report_file = report_dir.open_file(constants.INGESTION_REPORT_FILE_NAME)
       report_file.write(report.model_dump_json(indent=2))
+      if self._validation is not None:
+        report_dir.open_file(constants.VALIDATION_OUTPUT_FILE_NAME).write(
+            self._validation.to_json())
       return report_file
     except Exception:  # The report must never fail the run.
       logging.exception("Failed to write the ingestion report.")
       return None
+
+
+def _validation_summary(report: ValidationReport | None) -> Validation | None:
+  """Returns the report's `validation` block, or None without validation."""
+  if report is None:
+    return None
+  return Validation(passed=report.passed,
+                    rules=[
+                        ValidationRuleResult(ruleId=r.rule_id,
+                                             validator=r.validator,
+                                             severity=r.severity.value,
+                                             status=r.status.value,
+                                             checked=r.checked,
+                                             violations=r.violations,
+                                             message=r.message,
+                                             samples=[
+                                                 ValidationSample(
+                                                     file=s.location.file,
+                                                     row=s.location.row,
+                                                     column=s.location.column,
+                                                     message=s.message)
+                                                 for s in r.samples
+                                             ])
+                        for r in report.results
+                    ])
 
 
 def _node_counts(count: int, by_type: Counter[str]) -> NodeCounts:

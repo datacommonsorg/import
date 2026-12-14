@@ -30,6 +30,7 @@ from stats.importers.importer import mapping_errors
 from stats.importers.importer import missing_column_mappings_error
 from stats.importers.importer import read_csv_columns
 from stats.report.model.summary import ValidationErrorType
+from stats.validation.node_validation import triple_nodes
 from stats.writer.graph_writer import GraphWriter
 from util.filesystem import File
 
@@ -190,4 +191,6 @@ class EntitiesImporter(Importer):
       triples.extend(row_entity.triples())
 
     self.counts = self.counts.add(count_nodes_from_triples(triples))
+    if self.validation:
+      self.validation.observe(triple_nodes(triples, self.input_file.path))
     self.graph_writer.write_triples(triples, self.input_file)

@@ -61,6 +61,41 @@
       "outputPath": "<output>/preprocessor_reports/testsuite-run",
       "status": "SUCCESS",
       "workflowExecutionId": "testsuite-run"
+    },
+    "validation": {
+      "passed": true,
+      "rules": [
+        {
+          "checked": 8,
+          "message": "",
+          "ruleId": "dc.obs.required_props",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "validator": "PROPERTY_CHECK",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "message": "",
+          "ruleId": "dc.obs.date_format",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "validator": "PROPERTY_CHECK",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "message": "",
+          "ruleId": "dc.obs.value_numeric",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "validator": "PROPERTY_CHECK",
+          "violations": 0
+        }
+      ]
     }
   },
   "records": {

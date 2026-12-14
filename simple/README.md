@@ -33,7 +33,14 @@ All output is written under `--output_dir`, which can be a local path or a
   shards. Node shards are named `node-<index>-<uid>.jsonld` and observation
   shards are named `observation-<sanitized_input_file>-<index>.jsonld`.
 * `preprocessor_reports/[<WORKFLOW_EXECUTION_ID>/]ingestion_report.json`: the
-  run's status and a summary of each import folder.
+  run's status and a summary of each import folder, including the result of
+  node-level validation (`validation`).
+* `preprocessor_reports/[<WORKFLOW_EXECUTION_ID>/]validation_output.json`: the
+  full node-level validation report (PROTOTYPE; see
+  [VALIDATION.md](stats/validation/VALIDATION.md)).
+
+To validate the input without writing JSON-LD, pass `--validate_only` (a dry
+run, like `INGESTION_MODE=DRY_RUN`).
 
 Under the ingestion workflow (`WORKFLOW_EXECUTION_ID` set and `TEMP_LOCATION`
 a `gs://` path), the run's result, including any errors, is also written to

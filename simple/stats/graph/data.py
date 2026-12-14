@@ -299,29 +299,3 @@ def validate_variable_values(df: pd.DataFrame, file_path: str) -> None:
         f"Invalid or missing variable value(s) found in file '{file_path}': "
         f"{invalid[:10]}.",
         file_path=file_path)
-
-
-def validate_numeric_values(df: pd.DataFrame, file_path: str) -> None:
-  """Validates that all values in the 'value' column are numeric or NaN.
-
-  Raises:
-      PreprocessorError: If any non-numeric value is found.
-  """
-  # Convert values to numeric, coercion will map invalid strings to NaN
-  converted = pd.to_numeric(df[constants.COLUMN_VALUE], errors='coerce')
-  # Only perform expensive string operations on non-numeric candidates
-  na_mask = converted.isna() & df[constants.COLUMN_VALUE].notna()
-  if not na_mask.any():
-    return
-  val_series = df.loc[na_mask, constants.COLUMN_VALUE].astype(
-      str).str.strip().str.lower()
-  invalid_mask = ~val_series.isin(_STANDARD_NA_LOWER)
-  if not invalid_mask.any():
-    return
-  invalid_examples = df.loc[na_mask].loc[invalid_mask,
-                                         constants.COLUMN_VALUE].unique()
-  raise PreprocessorError(
-      f"Invalid non-numeric value(s) found in observation values of file '{file_path}': "
-      f"{list(invalid_examples)[:10]}. If these represent missing values, leave the"
-      f" cells empty or use one of: {constants.STANDARD_NA_VALUES}.",
-      file_path=file_path)
