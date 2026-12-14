@@ -36,9 +36,13 @@ hashes, so splitting the id space evenly splits the ids evenly.
 import concurrent.futures
 from dataclasses import dataclass
 from dataclasses import field
+import io
 import os
+import re
 
 import numpy as np
+
+from util.filesystem import Dir
 
 # Collision samples kept per file for the end-of-run summary.
 MAX_SAMPLES_PER_FILE = 3
@@ -47,6 +51,14 @@ _BUCKET_SIZE = 1 << 21
 # Cap worker threads so concurrent buckets stay memory-bounded (~0.5-2 GiB).
 _MAX_BUCKET_WORKERS = 32
 _ID_SPACE = 1 << 64
+
+# Number of top-byte hash buckets for multi-VM map/reduce collision detection
+# (bucket id = obs_id >> 56, yielding 256 equal-sized buckets).
+NUM_HASH_BUCKETS = 256
+_HASH_BUCKET_SHIFT = np.uint64(56)
+_HASH_BUCKET_BOUNDS = np.array([b << 56 for b in range(1, NUM_HASH_BUCKETS)],
+                               dtype=np.uint64)
+_BUCKET_FILE_RE = re.compile(r"^shard_(\d+)_file_(\d+)(?:_part_(\d+))?\.npy$")
 
 
 class ObsIds:
@@ -167,24 +179,12 @@ def find_cross_file_collisions(
     return _bucket_collisions([a[c[b]:c[b + 1]] for a, c in zip(arrays, cuts)])
 
   result = CrossFileCollisions()
+  file_paths = [file_path for file_path, _ in files]
 
   def _accumulate(bucket_results) -> None:
     for ids, owners, prev_owners in bucket_results:
-      for i in np.unique(owners).tolist():
-        key = files[i][0]
-        mine = owners == i
-        count = int(np.count_nonzero(mine))
-        result.file_counts[key] = result.file_counts.get(key, 0) + count
-        samples = result.file_samples.setdefault(key, [])
-        needed = max(0, MAX_SAMPLES_PER_FILE - len(samples))
-        for obs_id, prev in zip(ids[mine][:needed].tolist(),
-                                prev_owners[mine][:needed].tolist()):
-          if files[prev][0] == key:
-            samples.append(f"@id='dcid:obs_{obs_id:016x}...' also produced by"
-                           " another part of the file")
-          else:
-            samples.append(f"@id='dcid:obs_{obs_id:016x}...' also produced by"
-                           f" '{files[prev][0]}'")
+      _accumulate_bucket_collisions(result, file_paths, ids, owners,
+                                    prev_owners)
 
   workers = min(_MAX_BUCKET_WORKERS, _available_cpus())
   if workers > 1:
@@ -195,6 +195,33 @@ def find_cross_file_collisions(
     cuts = [_file_cuts(a) for a in arrays]
     _accumulate(_check_bucket(b) for b in range(num_buckets))
   return result
+
+
+def _accumulate_bucket_collisions(
+    result: CrossFileCollisions,
+    file_paths: list[str],
+    ids: np.ndarray,
+    owners: np.ndarray,
+    prev_owners: np.ndarray,
+) -> None:
+  """Accumulates one bucket's collisions into `result`."""
+  if not len(owners):
+    return
+  for i in np.unique(owners).tolist():
+    key = file_paths[i]
+    mine = owners == i
+    count = int(np.count_nonzero(mine))
+    result.file_counts[key] = result.file_counts.get(key, 0) + count
+    samples = result.file_samples.setdefault(key, [])
+    needed = max(0, MAX_SAMPLES_PER_FILE - len(samples))
+    for obs_id, prev in zip(ids[mine][:needed].tolist(),
+                            prev_owners[mine][:needed].tolist()):
+      if file_paths[prev] == key:
+        samples.append(f"@id='dcid:obs_{obs_id:016x}...' also produced by"
+                       " another part of the file")
+      else:
+        samples.append(f"@id='dcid:obs_{obs_id:016x}...' also produced by"
+                       f" '{file_paths[prev]}'")
 
 
 def _bucket_collisions(
@@ -226,3 +253,150 @@ def _bucket_collisions(
   owners = owners[order]
   dups = np.flatnonzero(ids[1:] == ids[:-1]) + 1
   return ids[dups], owners[dups], owners[dups - 1]
+
+
+def bucket_obs_ids_filename(shard_index: int,
+                            file_id: int,
+                            part_index: int = 0) -> str:
+  """Returns the bucket file name for a shard's (file_id, part_index) ids."""
+  if part_index:
+    return f"shard_{shard_index:04d}_file_{file_id:06d}_part_{part_index:04d}.npy"
+  return f"shard_{shard_index:04d}_file_{file_id:06d}.npy"
+
+
+def parse_bucket_obs_ids_filename(name: str) -> tuple[int, int, int] | None:
+  """Parses (file_id, part_index, shard_index) from a bucket `.npy` filename."""
+  match = _BUCKET_FILE_RE.match(name)
+  if not match:
+    return None
+  shard_idx = int(match.group(1))
+  file_id = int(match.group(2))
+  part_idx = int(match.group(3)) if match.group(3) is not None else 0
+  return file_id, part_idx, shard_idx
+
+
+def _save_npy_bytes(ids: np.ndarray) -> bytes:
+  buf = io.BytesIO()
+  np.save(buf, ids, allow_pickle=False)
+  return buf.getvalue()
+
+
+def _load_npy_bytes(data: bytes) -> np.ndarray:
+  return np.load(io.BytesIO(data), allow_pickle=False)
+
+
+def write_bucketed_obs_ids(
+    ids: np.ndarray,
+    obs_ids_root: Dir,
+    shard_index: int,
+    file_id: int,
+    part_index: int = 0,
+) -> list[int]:
+  """Partitions sorted uint64 `ids` into 256 top-byte buckets (`ids >> 56`).
+
+  Writes compact sorted `.npy` files under
+  `<obs_ids_root>/bucket_<00..ff>/shard_<idx>_file_<fid>[_part_<pid>].npy`.
+  Works on both local disk and GCS via `util.filesystem.Dir`.
+
+  Returns the list of non-empty bucket ids written.
+  """
+  if not len(ids):
+    return []
+  cuts = np.concatenate(([0], np.searchsorted(ids,
+                                              _HASH_BUCKET_BOUNDS), [len(ids)]))
+  file_name = bucket_obs_ids_filename(shard_index, file_id, part_index)
+  written: list[int] = []
+  for b in range(NUM_HASH_BUCKETS):
+    start, end = int(cuts[b]), int(cuts[b + 1])
+    if start == end:
+      continue
+    bucket_dir = obs_ids_root.open_dir(f"bucket_{b:02x}", create=True)
+    bucket_dir.open_file(file_name).write_bytes(_save_npy_bytes(ids[start:end]))
+    written.append(b)
+  return written
+
+
+def _reduce_one_hash_bucket(
+    obs_ids_root: Dir,
+    bucket_id: int,
+    file_paths_by_id: dict[int, str],
+) -> CrossFileCollisions:
+  """Finds cross-file collisions within a single top-byte hash bucket."""
+  bucket_dir = obs_ids_root.open_dir(f"bucket_{bucket_id:02x}", create=False)
+  entries: list[tuple[int, int, int, object]] = []
+  for f in bucket_dir.all_files():
+    parsed = parse_bucket_obs_ids_filename(f.name())
+    if parsed is None:
+      continue
+    file_id, part_idx, shard_idx = parsed
+    entries.append((file_id, part_idx, shard_idx, f))
+  if len(entries) < 2:
+    return CrossFileCollisions()
+
+  # Preserve exact global import order: (file_id, part_index, shard_index).
+  entries.sort(key=lambda e: (e[0], e[1], e[2]))
+  file_paths = [file_paths_by_id[file_id] for file_id, _, _, _ in entries]
+  arrays = [_load_npy_bytes(f.read_all_bytes()) for _, _, _, f in entries]
+
+  result = CrossFileCollisions()
+  total_ids = sum(len(a) for a in arrays)
+  if total_ids <= _BUCKET_SIZE:
+    ids, owners, prev_owners = _bucket_collisions(arrays)
+    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
+    return result
+
+  # Sub-bucket large hash buckets so memory stays bounded even at 100B scale.
+  num_sub = max(1, -(-total_ids // _BUCKET_SIZE))
+  bucket_lo = bucket_id << 56
+  bucket_span = 1 << 56
+  inner_bounds = np.array(
+      [bucket_lo + s * bucket_span // num_sub for s in range(1, num_sub)],
+      dtype=np.uint64)
+  cuts = [
+      np.concatenate(([0], np.searchsorted(a, inner_bounds), [len(a)]))
+      for a in arrays
+  ]
+  for s in range(num_sub):
+    ids, owners, prev_owners = _bucket_collisions(
+        [a[c[s]:c[s + 1]] for a, c in zip(arrays, cuts)])
+    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
+  return result
+
+
+def reduce_bucket_collisions(
+    obs_ids_root: Dir,
+    bucket_ids: list[int],
+    file_paths_by_id: dict[int, str],
+) -> CrossFileCollisions:
+  """Runs collision detection across `bucket_ids` for one reduce shard."""
+  sorted_buckets = sorted(bucket_ids)
+  if not sorted_buckets:
+    return CrossFileCollisions()
+  workers = min(_MAX_BUCKET_WORKERS, _available_cpus(), len(sorted_buckets))
+  if workers > 1:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+      per_bucket = list(
+          pool.map(
+              lambda b: _reduce_one_hash_bucket(
+                  obs_ids_root, b, file_paths_by_id), sorted_buckets))
+  else:
+    per_bucket = [
+        _reduce_one_hash_bucket(obs_ids_root, b, file_paths_by_id)
+        for b in sorted_buckets
+    ]
+  return merge_cross_file_collisions(per_bucket)
+
+
+def merge_cross_file_collisions(
+    results: list[CrossFileCollisions],) -> CrossFileCollisions:
+  """Merges multiple `CrossFileCollisions` (e.g. across buckets or shards)."""
+  merged = CrossFileCollisions()
+  for res in results:
+    for file_path, count in res.file_counts.items():
+      merged.file_counts[file_path] = (merged.file_counts.get(file_path, 0) +
+                                       count)
+      samples = merged.file_samples.setdefault(file_path, [])
+      needed = max(0, MAX_SAMPLES_PER_FILE - len(samples))
+      if needed:
+        samples.extend(res.file_samples.get(file_path, [])[:needed])
+  return merged

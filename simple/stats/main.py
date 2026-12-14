@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import logging
+import os
 
 from absl import app
 from absl import flags
+
 from stats import constants
 from stats.logger import initialize_logger
+from stats.multivm import Phase
 from stats.runner import Runner
 
 FLAGS = flags.FLAGS
@@ -49,11 +52,42 @@ flags.DEFINE_integer(
     "to 256 MiB; see file_split.num_parts.",
     lower_bound=1,
 )
+flags.DEFINE_integer(
+    "shard_index",
+    None,
+    "0-based shard index for multi-VM Cloud Batch runs. Defaults to "
+    "int(os.environ.get('BATCH_TASK_INDEX', 0)).",
+    lower_bound=0,
+)
+flags.DEFINE_integer(
+    "shard_count",
+    None,
+    "Total number of shards for multi-VM Cloud Batch runs (1 = single-VM). "
+    "Defaults to int(os.environ.get('BATCH_TASK_COUNT', 1)).",
+    lower_bound=1,
+)
+flags.DEFINE_enum(
+    "phase",
+    Phase.ALL.value,
+    [p.value for p in Phase],
+    "Execution phase: 'all' (single-VM), 'map', or 'reduce' (multi-VM).",
+)
+flags.DEFINE_string(
+    "run_id",
+    None,
+    "Deterministic run ID shared across multi-VM map/reduce shards. Defaults "
+    "to WORKFLOW_EXECUTION_ID or 'default'.",
+)
 
 
 def main(_):
   initialize_logger()
   logging.info("Starting stats data importer job.")
+
+  shard_index = (FLAGS.shard_index if FLAGS.shard_index is not None else int(
+      os.environ.get("BATCH_TASK_INDEX", 0)))
+  shard_count = (FLAGS.shard_count if FLAGS.shard_count is not None else int(
+      os.environ.get("BATCH_TASK_COUNT", 1)))
 
   Runner(
       input_dir_path=FLAGS.input_dir,
@@ -61,6 +95,10 @@ def main(_):
       import_names=FLAGS.imports,
       max_workers=FLAGS.max_workers,
       split_file_bytes=FLAGS.split_file_bytes,
+      shard_index=shard_index,
+      shard_count=shard_count,
+      phase=FLAGS.phase,
+      run_id=FLAGS.run_id,
   ).run()
   logging.info("Runner finished successfully.")
 
