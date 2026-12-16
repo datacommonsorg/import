@@ -327,12 +327,7 @@ public class IncrementalDiffTest {
             tsRecord("V_APPEND_LARGE", "", "f1"), "geoId/06", List.of(new DateValue("2000", "0")));
     ExistingTimeSeriesMeta oldMeta =
         new ExistingTimeSeriesMeta(
-            "V_APPEND_LARGE",
-            "geoId/06",
-            "",
-            "f1",
-            base.getContentHash(),
-            base.getMaxDate());
+            "V_APPEND_LARGE", "geoId/06", "", "f1", base.getContentHash(), base.getMaxDate());
 
     int extraObs = IncrementalTimeSeriesDiff.MAX_OBS_PER_MUTATION_GROUP + 12;
     List<DateValue> allObs = new ArrayList<>(1 + extraObs);
@@ -468,18 +463,12 @@ public class IncrementalDiffTest {
             .build();
 
     Node provisionalExisting =
-        Node.builder()
-            .subjectId("geoId/12")
-            .types(List.of("ProvisionalNode"))
-            .build();
+        Node.builder().subjectId("geoId/12").types(List.of("ProvisionalNode")).build();
     NodeRecord provisionalExistingOld =
         new NodeRecord("geoId/12", "geoId/12", null, "Florida", List.of("State"));
 
     Node provisionalNew =
-        Node.builder()
-            .subjectId("geoId/99")
-            .types(List.of("ProvisionalNode"))
-            .build();
+        Node.builder().subjectId("geoId/99").types(List.of("ProvisionalNode")).build();
 
     NodeRecord existingOnly =
         new NodeRecord("otherImportNode", "otherImportNode", null, "Other", List.of("Thing"));
@@ -508,7 +497,8 @@ public class IncrementalDiffTest {
                 .withCoder(
                     KvCoder.of(StringUtf8Coder.of(), SerializableCoder.of(NodeRecord.class))));
 
-    PCollection<Mutation> writes = IncrementalNodeDiff.diffNodes("test", spanner, newNodes, oldNodes);
+    PCollection<Mutation> writes =
+        IncrementalNodeDiff.diffNodes("test", spanner, newNodes, oldNodes);
 
     PAssert.that(writes)
         .satisfies(
@@ -641,10 +631,8 @@ public class IncrementalDiffTest {
             "benchEntity/12340008");
     List<KV<String, MutationGroup>> bucketItems = new ArrayList<>();
     for (String entity : unsortedEntities) {
-      Mutation m =
-          Mutation.newInsertOrUpdateBuilder("Node").set("subject_id").to(entity).build();
-      bucketItems.add(
-          KV.of(SpannerKeyRangePartition.nodePk(entity), MutationGroup.create(m)));
+      Mutation m = Mutation.newInsertOrUpdateBuilder("Node").set("subject_id").to(entity).build();
+      bucketItems.add(KV.of(SpannerKeyRangePartition.nodePk(entity), MutationGroup.create(m)));
     }
 
     List<String> sortedIds = new ArrayList<>();

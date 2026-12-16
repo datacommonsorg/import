@@ -287,8 +287,7 @@ public final class IncrementalTimeSeriesDiff {
             "ClassifyTimeSeries-" + importName,
             ParDo.of(new ClassifyTimeSeriesFn(importName, spannerClient))
                 .withOutputTags(
-                    MUTATION_GROUP_TAG,
-                    TupleTagList.of(OVERFLOW_OBS_TAG).and(REVISED_SERIES_TAG)));
+                    MUTATION_GROUP_TAG, TupleTagList.of(OVERFLOW_OBS_TAG).and(REVISED_SERIES_TAG)));
   }
 
   static Mutation buildObsMutation(
@@ -346,6 +345,17 @@ public final class IncrementalTimeSeriesDiff {
       }
     }
 
+    return chunkTimeSeriesMutationGroups(tsMutation, obsMutations);
+  }
+
+  /**
+   * Packs a parent {@code TimeSeries} mutation and its child {@code Observation} mutations into one
+   * primary {@link MutationGroup} (up to {@link #MAX_OBS_PER_MUTATION_GROUP} children) plus any
+   * overflow {@code Observation}-only {@link MutationGroup}s so no single commit exceeds Spanner's
+   * per-commit mutation limit.
+   */
+  static List<MutationGroup> chunkTimeSeriesMutationGroups(
+      Mutation tsMutation, List<Mutation> obsMutations) {
     List<MutationGroup> groups = new ArrayList<>();
     if (obsMutations.isEmpty()) {
       groups.add(MutationGroup.create(tsMutation));
@@ -363,6 +373,20 @@ public final class IncrementalTimeSeriesDiff {
       }
     }
     return groups;
+  }
+
+  private static List<Mutation> buildObsMutations(
+      String obsTable,
+      TimeSeriesRecord rec,
+      String entity1,
+      List<DateValue> observations,
+      Counter obsWrittenCounter) {
+    List<Mutation> obsMutations = new ArrayList<>(observations.size());
+    for (DateValue dv : observations) {
+      obsWrittenCounter.inc();
+      obsMutations.add(buildObsMutation(obsTable, rec, entity1, dv));
+    }
+    return obsMutations;
   }
 
   private static final class ClassifyTimeSeriesFn
@@ -441,35 +465,9 @@ public final class IncrementalTimeSeriesDiff {
         newCounter.inc();
         Mutation tsMutation =
             rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate());
-        List<Mutation> obsMutations = new ArrayList<>(sortedObs.size());
-        for (DateValue dv : sortedObs) {
-          obsWrittenCounter.inc();
-          obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
-        }
-        if (obsMutations.isEmpty()) {
-          out.get(MUTATION_GROUP_TAG).output(KV.of(pkStr, MutationGroup.create(tsMutation)));
-        } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
-          out.get(MUTATION_GROUP_TAG)
-              .output(KV.of(pkStr, MutationGroup.create(tsMutation, obsMutations)));
-        } else {
-          out.get(MUTATION_GROUP_TAG)
-              .output(
-                  KV.of(
-                      pkStr,
-                      MutationGroup.create(
-                          tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP))));
-          for (int start = MAX_OBS_PER_MUTATION_GROUP;
-              start < obsMutations.size();
-              start += MAX_OBS_PER_MUTATION_GROUP) {
-            int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
-            out.get(OVERFLOW_OBS_TAG)
-                .output(
-                    KV.of(
-                        pkStr,
-                        MutationGroup.create(
-                            obsMutations.get(start), obsMutations.subList(start + 1, end))));
-          }
-        }
+        List<Mutation> obsMutations =
+            buildObsMutations(obsTable, rec, incoming.getEntity1(), sortedObs, obsWrittenCounter);
+        emitSeriesWithOverflow(out, pkStr, tsMutation, obsMutations);
         return;
       }
 
@@ -486,43 +484,25 @@ public final class IncrementalTimeSeriesDiff {
         appendOnlyCounter.inc();
         Mutation tsMutation =
             rec.toMutationWithHash(tsTable, incoming.getContentHash(), incoming.getMaxDate());
-        List<DateValue> tailObs =
-            TimeSeriesContentHash.tailAfter(sortedObs, existing.getMaxDate());
-        List<Mutation> obsMutations = new ArrayList<>(tailObs.size());
-        for (DateValue dv : tailObs) {
-          obsWrittenCounter.inc();
-          obsMutations.add(buildObsMutation(obsTable, rec, incoming.getEntity1(), dv));
-        }
-        if (obsMutations.isEmpty()) {
-          out.get(MUTATION_GROUP_TAG).output(KV.of(pkStr, MutationGroup.create(tsMutation)));
-        } else if (obsMutations.size() <= MAX_OBS_PER_MUTATION_GROUP) {
-          out.get(MUTATION_GROUP_TAG)
-              .output(KV.of(pkStr, MutationGroup.create(tsMutation, obsMutations)));
-        } else {
-          out.get(MUTATION_GROUP_TAG)
-              .output(
-                  KV.of(
-                      pkStr,
-                      MutationGroup.create(
-                          tsMutation, obsMutations.subList(0, MAX_OBS_PER_MUTATION_GROUP))));
-          for (int start = MAX_OBS_PER_MUTATION_GROUP;
-              start < obsMutations.size();
-              start += MAX_OBS_PER_MUTATION_GROUP) {
-            int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
-            out.get(OVERFLOW_OBS_TAG)
-                .output(
-                    KV.of(
-                        pkStr,
-                        MutationGroup.create(
-                            obsMutations.get(start), obsMutations.subList(start + 1, end))));
-          }
-        }
+        List<DateValue> tailObs = TimeSeriesContentHash.tailAfter(sortedObs, existing.getMaxDate());
+        List<Mutation> obsMutations =
+            buildObsMutations(obsTable, rec, incoming.getEntity1(), tailObs, obsWrittenCounter);
+        emitSeriesWithOverflow(out, pkStr, tsMutation, obsMutations);
         return;
       }
 
       // Case 3: Historical revision, deletion of dates, or legacy backfill (oldHash == null)
       revisedCounter.inc();
       out.get(REVISED_SERIES_TAG).output(incoming);
+    }
+
+    private static void emitSeriesWithOverflow(
+        MultiOutputReceiver out, String pkStr, Mutation tsMutation, List<Mutation> obsMutations) {
+      List<MutationGroup> groups = chunkTimeSeriesMutationGroups(tsMutation, obsMutations);
+      out.get(MUTATION_GROUP_TAG).output(KV.of(pkStr, groups.get(0)));
+      for (int i = 1; i < groups.size(); i++) {
+        out.get(OVERFLOW_OBS_TAG).output(KV.of(pkStr, groups.get(i)));
+      }
     }
   }
 
@@ -566,8 +546,7 @@ public final class IncrementalTimeSeriesDiff {
 
     @ProcessElement
     public void processElement(
-        @Element List<NewTimeSeriesBundle> batch,
-        OutputReceiver<KV<String, MutationGroup>> out) {
+        @Element List<NewTimeSeriesBundle> batch, OutputReceiver<KV<String, MutationGroup>> out) {
       List<NewTimeSeriesBundle> bundles = new ArrayList<>();
       KeySet.Builder keySetBuilder = KeySet.newBuilder();
       for (NewTimeSeriesBundle b : batch) {

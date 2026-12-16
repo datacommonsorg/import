@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -76,8 +77,7 @@ import org.slf4j.LoggerFactory;
  *       thread so they are always attributed to the active {@code MetricsContainer}.
  * </ul>
  */
-public class AsyncSpannerWrite
-    extends PTransform<PCollection<MutationGroup>, PCollection<Void>> {
+public class AsyncSpannerWrite extends PTransform<PCollection<MutationGroup>, PCollection<Void>> {
   private static final Logger LOGGER = LoggerFactory.getLogger(AsyncSpannerWrite.class);
 
   public static final int DEFAULT_MAX_BATCH_ROWS = 2000;
@@ -556,7 +556,7 @@ public class AsyncSpannerWrite
             CompletableFuture.runAsync(
                 () -> {
                   try {
-                    writeWithAbortedRetry(batch);
+                    writeWithTransientRetry(batch);
                     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     bundleSuccessBatches.incrementAndGet();
                     bundleSuccessGroups.addAndGet(groupCount);
@@ -600,7 +600,7 @@ public class AsyncSpannerWrite
           || code == ErrorCode.INTERNAL;
     }
 
-    private void writeWithAbortedRetry(List<Mutation> batch) {
+    private void writeWithTransientRetry(List<Mutation> batch) {
       long backoffMs = INITIAL_RETRY_BACKOFF_MS;
       for (int attempt = 0; ; attempt++) {
         try {
@@ -609,7 +609,7 @@ public class AsyncSpannerWrite
         } catch (SpannerException e) {
           if (isRetryableSpannerError(e) && attempt < MAX_TRANSIENT_RETRIES) {
             long delayMs = e.getRetryDelayInMillis();
-            long jitterMs = java.util.concurrent.ThreadLocalRandom.current().nextLong(0, Math.max(1L, backoffMs / 2));
+            long jitterMs = ThreadLocalRandom.current().nextLong(0, Math.max(1L, backoffMs / 2));
             long sleepMs = delayMs > 0 ? delayMs : backoffMs + jitterMs;
             backoffMs = Math.min(backoffMs * 2, MAX_RETRY_BACKOFF_MS);
             LOGGER.warn(

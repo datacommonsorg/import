@@ -32,7 +32,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
 import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
@@ -593,8 +592,7 @@ public class AsyncSpannerWriteTest {
 
     // Every batch must be strictly sorted in PK order and contiguous.
     List<List<Mutation>> sortedBatches = new ArrayList<>(batches);
-    sortedBatches.sort(
-        Comparator.comparing(b -> b.get(0).asMap().get("subject_id").getString()));
+    sortedBatches.sort(Comparator.comparing(b -> b.get(0).asMap().get("subject_id").getString()));
 
     List<String> reconstructed = new ArrayList<>();
     for (List<Mutation> batch : sortedBatches) {

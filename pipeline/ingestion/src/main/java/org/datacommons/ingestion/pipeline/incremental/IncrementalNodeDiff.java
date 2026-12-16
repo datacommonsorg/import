@@ -48,6 +48,7 @@ public final class IncrementalNodeDiff {
 
   private IncrementalNodeDiff() {}
 
+  /** Attaches the incremental {@code Node} diff and partitioned writes to the pipeline. */
   public static PCollection<Void> apply(
       Pipeline pipeline,
       SpannerClient spannerClient,

@@ -34,7 +34,9 @@ public final class TimeSeriesContentHash {
 
   private TimeSeriesContentHash() {}
 
-  /** Sorts and deduplicates observations by {@code date ASC} (last value wins on duplicate date). */
+  /**
+   * Sorts and deduplicates observations by {@code date ASC} (last value wins on duplicate date).
+   */
   public static List<DateValue> sortAndDedupe(Iterable<DateValue> observations) {
     TreeMap<String, String> byDate = new TreeMap<>();
     for (DateValue dv : observations) {

@@ -43,10 +43,10 @@ import org.apache.beam.sdk.values.PCollection;
 public final class SpannerKeyRangePartition
     extends PTransform<PCollection<KV<String, MutationGroup>>, PCollection<MutationGroup>> {
 
-  /** NUL separator sorts before all printable characters, preserving tuple lexicographical order. */
+  /**
+   * NUL separator sorts before all printable characters, preserving tuple lexicographical order.
+   */
   public static final char KEY_SEP = '\0';
-
-  public static final String KEY_SEP_STR = "\0";
 
   static final int DEFAULT_MAX_SORT_CHUNK_SIZE = 50_000;
 
@@ -55,6 +55,9 @@ public final class SpannerKeyRangePartition
 
   private SpannerKeyRangePartition(
       SerializableFunction<String, String> bucketFn, int maxSortChunkSize) {
+    if (maxSortChunkSize <= 0) {
+      throw new IllegalArgumentException("maxSortChunkSize must be > 0");
+    }
     this.bucketFn = bucketFn;
     this.maxSortChunkSize = maxSortChunkSize;
   }
@@ -94,7 +97,9 @@ public final class SpannerKeyRangePartition
     return nonNull(subjectId);
   }
 
-  /** Builds a canonical PK sort key for {@code Edge(subject_id, predicate, object_id, provenance)}. */
+  /**
+   * Builds a canonical PK sort key for {@code Edge(subject_id, predicate, object_id, provenance)}.
+   */
   public static String edgePk(
       String subjectId, String predicate, String objectId, String provenance) {
     return nonNull(subjectId)
@@ -129,8 +134,8 @@ public final class SpannerKeyRangePartition
    * <p>For example:
    *
    * <ul>
-   *   <li>{@code "benchEntity/12345678"} -&gt; {@code "benchEntity/1234"} (at most 10,000 contiguous
-   *       numeric IDs per bucket)
+   *   <li>{@code "benchEntity/12345678"} -&gt; {@code "benchEntity/1234"} (at most 10,000
+   *       contiguous numeric IDs per bucket)
    *   <li>{@code "megaPlace/12345678"} -&gt; {@code "megaPlace/1234"}
    *   <li>{@code "geoId/06"} -&gt; {@code "geoId/06"}
    * </ul>
@@ -172,7 +177,8 @@ public final class SpannerKeyRangePartition
     }
     String variableMeasured = pk.substring(0, firstSep);
     int secondSep = pk.indexOf(KEY_SEP, firstSep + 1);
-    String entity1 = secondSep >= 0 ? pk.substring(firstSep + 1, secondSep) : pk.substring(firstSep + 1);
+    String entity1 =
+        secondSep >= 0 ? pk.substring(firstSep + 1, secondSep) : pk.substring(firstSep + 1);
     return variableMeasured + KEY_SEP + prefixBucket(entity1);
   }
 

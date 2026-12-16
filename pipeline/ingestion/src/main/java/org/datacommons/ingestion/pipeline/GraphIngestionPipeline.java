@@ -179,6 +179,13 @@ public class GraphIngestionPipeline {
       IngestionPipelineOptions options) {
     LOGGER.info("Import: {} Graph path: {}", importName, graphPath);
 
+    boolean incrementalWrite = options.getIncrementalWrite();
+    PipelineUtils.InputFormat format = PipelineUtils.resolveFormat(graphPath);
+    if (incrementalWrite && format == PipelineUtils.InputFormat.TFRECORD) {
+      throw new UnsupportedOperationException(
+          "Incremental write is not supported for TFRECORD imports");
+    }
+
     boolean isBaseDc = options.getIsBaseDc();
     String provenance = ProvenanceUtils.getProvenanceDcid(importName, isBaseDc);
 
@@ -194,11 +201,11 @@ public class GraphIngestionPipeline {
     Counter timeSeriesCounter =
         Metrics.counter(GraphIngestionPipeline.class, "timeseries_count:" + shortName);
 
-    boolean incrementalWrite = options.getIncrementalWrite();
     boolean useDataBoost = options.getUseDataBoost();
 
     // 1. Prepare Deletes:
-    // In incremental mode, we diff against Spanner instead of deleting and rewriting the provenance.
+    // In incremental mode, we diff against Spanner instead of deleting and rewriting the
+    // provenance.
     PCollection<Void> deleteObsWait = null;
     PCollection<Void> deleteEdgesWait = null;
     if (!incrementalWrite) {
@@ -223,32 +230,20 @@ public class GraphIngestionPipeline {
       }
     }
 
-    PipelineUtils.InputFormat format = PipelineUtils.resolveFormat(graphPath);
     if (format == PipelineUtils.InputFormat.TFRECORD) {
       TfRecordProcessingResult result =
           processTfRecordImport(
               pipeline, importName, graphPath, isBaseDc, obsCounter, timeSeriesCounter);
-      if (incrementalWrite) {
-        IncrementalTimeSeriesDiff.apply(
-            pipeline,
-            spannerClient,
-            importName,
-            provenance,
-            result.uniqueSeries,
-            result.obsDataPoints,
-            useDataBoost);
-      } else {
-        writeToSpanner(
-            pipeline,
-            spannerClient,
-            importName,
-            result.nodeMutations,
-            result.edgeMutations,
-            result.uniqueSeries,
-            result.obsDataPoints,
-            deleteObsWait,
-            deleteEdgesWait);
-      }
+      writeToSpanner(
+          pipeline,
+          spannerClient,
+          importName,
+          result.nodeMutations,
+          result.edgeMutations,
+          result.uniqueSeries,
+          result.obsDataPoints,
+          deleteObsWait,
+          deleteEdgesWait);
       return;
     }
 

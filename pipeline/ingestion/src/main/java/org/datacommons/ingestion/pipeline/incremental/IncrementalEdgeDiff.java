@@ -14,7 +14,6 @@
 
 package org.datacommons.ingestion.pipeline.incremental;
 
-import com.google.cloud.spanner.Key;
 import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
@@ -54,6 +53,7 @@ public final class IncrementalEdgeDiff {
 
   private IncrementalEdgeDiff() {}
 
+  /** Attaches the incremental {@code Edge} diff and partitioned writes/deletes to the pipeline. */
   public static void apply(
       Pipeline pipeline,
       SpannerClient spannerClient,
@@ -71,7 +71,8 @@ public final class IncrementalEdgeDiff {
                   public void processElement(
                       @Element NodeSubGraph subGraph, OutputReceiver<KV<String, Edge>> out) {
                     for (Edge e : subGraph.getEdges()) {
-                      out.output(KV.of(edgeKey(e.getSubjectId(), e.getPredicate(), e.getObjectId()), e));
+                      out.output(
+                          KV.of(edgeKey(e.getSubjectId(), e.getPredicate(), e.getObjectId()), e));
                     }
                   }
                 }));
@@ -121,11 +122,9 @@ public final class IncrementalEdgeDiff {
     spannerClient.writeMutationGroups(pipeline, "DeleteIncrementalEdges-" + importName, deletes);
   }
 
-  private static final class KeyEdgeMutationFn
-      extends DoFn<Mutation, KV<String, MutationGroup>> {
+  private static final class KeyEdgeMutationFn extends DoFn<Mutation, KV<String, MutationGroup>> {
     @ProcessElement
-    public void processElement(
-        @Element Mutation m, OutputReceiver<KV<String, MutationGroup>> out) {
+    public void processElement(@Element Mutation m, OutputReceiver<KV<String, MutationGroup>> out) {
       String pk;
       if (m.getOperation() == Mutation.Op.DELETE) {
         com.google.cloud.spanner.Key k = m.getKeySet().getKeys().iterator().next();
@@ -164,7 +163,11 @@ public final class IncrementalEdgeDiff {
   }
 
   static String edgeKey(String subjectId, String predicate, String objectId) {
-    return String.join("\u001f", subjectId, predicate, objectId);
+    return String.join(
+        "\u001f",
+        subjectId != null ? subjectId : "",
+        predicate != null ? predicate : "",
+        objectId != null ? objectId : "");
   }
 
   private static final class DiffEdgesFn extends DoFn<KV<String, CoGbkResult>, Mutation> {
@@ -206,12 +209,8 @@ public final class IncrementalEdgeDiff {
         deletedCounter.inc();
         com.google.cloud.spanner.Key pk =
             com.google.cloud.spanner.Key.of(
-                oldEdge.subjectId(),
-                oldEdge.predicate(),
-                oldEdge.objectId(),
-                oldEdge.provenance());
-        out.get(DELETE_EDGE_TAG)
-            .output(Mutation.delete(spannerClient.getEdgeTableName(), pk));
+                oldEdge.subjectId(), oldEdge.predicate(), oldEdge.objectId(), oldEdge.provenance());
+        out.get(DELETE_EDGE_TAG).output(Mutation.delete(spannerClient.getEdgeTableName(), pk));
       }
     }
   }
