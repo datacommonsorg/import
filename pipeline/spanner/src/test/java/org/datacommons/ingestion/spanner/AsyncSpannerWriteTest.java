@@ -21,6 +21,7 @@ import static org.junit.Assert.fail;
 import com.google.cloud.spanner.ErrorCode;
 import com.google.cloud.spanner.Key;
 import com.google.cloud.spanner.Mutation;
+import com.google.cloud.spanner.SpannerException;
 import com.google.cloud.spanner.SpannerExceptionFactory;
 import com.google.cloud.spanner.Value;
 import java.util.ArrayList;
@@ -38,6 +39,7 @@ import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.metrics.MetricNameFilter;
 import org.apache.beam.sdk.metrics.MetricResult;
 import org.apache.beam.sdk.metrics.MetricsFilter;
+import org.apache.beam.sdk.options.ValueProvider;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.transforms.Create;
 import org.junit.Rule;
@@ -357,6 +359,206 @@ public class AsyncSpannerWriteTest {
     fn.teardown();
 
     assertEquals(2, attempts.get());
+  }
+
+  @Test
+  public void testDefaults_maxInFlightIsTwo() {
+    assertEquals(2, AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT);
+    AsyncSpannerWrite transform = AsyncSpannerWrite.builder().spannerConfig(testConfig()).build();
+    assertEquals(2, transform.getMaxInFlight());
+    assertEquals(AsyncSpannerWrite.DEFAULT_MAX_BATCH_ROWS, transform.getMaxBatchRows());
+    assertEquals(AsyncSpannerWrite.DEFAULT_MAX_BATCH_MUTATIONS, transform.getMaxBatchMutations());
+    assertEquals(AsyncSpannerWrite.DEFAULT_MAX_BATCH_BYTES, transform.getMaxBatchBytes());
+  }
+
+  @Test
+  public void testEmulatorHost_clampsMaxInFlightToOne() {
+    final AtomicInteger currentInFlight = new AtomicInteger(0);
+    final AtomicInteger peakInFlight = new AtomicInteger(0);
+    SpannerConfig emulatorConfig =
+        testConfig().withEmulatorHost(ValueProvider.StaticValueProvider.of("localhost:9010"));
+
+    AsyncSpannerWrite.AsyncWriteFn fn =
+        new AsyncSpannerWrite.AsyncWriteFn(
+            emulatorConfig,
+            /* maxBatchRows= */ 1,
+            /* maxBatchMutations= */ 1000,
+            /* maxBatchBytes= */ 1024 * 1024,
+            /* maxInFlight= */ 4,
+            cfg ->
+                new AsyncSpannerWrite.BatchWriter() {
+                  @Override
+                  public void writeBatch(List<Mutation> mutations) {
+                    int active = currentInFlight.incrementAndGet();
+                    peakInFlight.accumulateAndGet(active, Math::max);
+                    try {
+                      Thread.sleep(10);
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    } finally {
+                      currentInFlight.decrementAndGet();
+                    }
+                  }
+
+                  @Override
+                  public void close() {}
+                });
+
+    fn.setup();
+    fn.startBundle();
+    for (int i = 0; i < 6; i++) {
+      fn.processElement(MutationGroup.create(nodeMutation("emu-" + i, "v")));
+    }
+    fn.finishBundle();
+    fn.teardown();
+
+    assertEquals(1, peakInFlight.get());
+  }
+
+  @Test
+  public void testTransientRetryableErrors_retriedWithExponentialBackoff() {
+    ErrorCode[] transientCodes = {
+      ErrorCode.DEADLINE_EXCEEDED,
+      ErrorCode.UNAVAILABLE,
+      ErrorCode.RESOURCE_EXHAUSTED,
+      ErrorCode.INTERNAL
+    };
+
+    for (ErrorCode code : transientCodes) {
+      final AtomicInteger attempts = new AtomicInteger(0);
+      final List<Long> sleepDurations = new CopyOnWriteArrayList<>();
+
+      AsyncSpannerWrite.AsyncWriteFn fn =
+          new AsyncSpannerWrite.AsyncWriteFn(
+              testConfig(),
+              /* maxBatchRows= */ 10,
+              /* maxBatchMutations= */ 1000,
+              /* maxBatchBytes= */ 1024 * 1024,
+              /* maxInFlight= */ 2,
+              cfg ->
+                  new AsyncSpannerWrite.BatchWriter() {
+                    @Override
+                    public void writeBatch(List<Mutation> mutations) {
+                      int attempt = attempts.incrementAndGet();
+                      if (attempt <= 3) {
+                        throw SpannerExceptionFactory.newSpannerException(
+                            code, "simulated transient " + code);
+                      }
+                    }
+
+                    @Override
+                    public void close() {}
+                  },
+              sleepDurations::add);
+
+      fn.setup();
+      fn.startBundle();
+      fn.processElement(MutationGroup.create(nodeMutation("k-" + code.name(), "v")));
+      fn.finishBundle();
+      fn.teardown();
+
+      assertEquals("Expected 3 retries + 1 success for " + code, 4, attempts.get());
+      assertEquals(3, sleepDurations.size());
+      // Exponential backoff + jitter: [100,150), [200,300), [400,600)
+      assertTrue(
+          "1st backoff out of [100,150): " + sleepDurations.get(0),
+          sleepDurations.get(0) >= 100L && sleepDurations.get(0) < 150L);
+      assertTrue(
+          "2nd backoff out of [200,300): " + sleepDurations.get(1),
+          sleepDurations.get(1) >= 200L && sleepDurations.get(1) < 300L);
+      assertTrue(
+          "3rd backoff out of [400,600): " + sleepDurations.get(2),
+          sleepDurations.get(2) >= 400L && sleepDurations.get(2) < 600L);
+    }
+  }
+
+  @Test
+  public void testRetryExhaustion_failsBundleAfterMaxTransientRetries() {
+    final AtomicInteger attempts = new AtomicInteger(0);
+    final List<Long> sleepDurations = new CopyOnWriteArrayList<>();
+
+    AsyncSpannerWrite.AsyncWriteFn fn =
+        new AsyncSpannerWrite.AsyncWriteFn(
+            testConfig(),
+            /* maxBatchRows= */ 10,
+            /* maxBatchMutations= */ 1000,
+            /* maxBatchBytes= */ 1024 * 1024,
+            /* maxInFlight= */ 2,
+            cfg ->
+                new AsyncSpannerWrite.BatchWriter() {
+                  @Override
+                  public void writeBatch(List<Mutation> mutations) {
+                    attempts.incrementAndGet();
+                    throw SpannerExceptionFactory.newSpannerException(
+                        ErrorCode.DEADLINE_EXCEEDED, "persistent deadline exceeded");
+                  }
+
+                  @Override
+                  public void close() {}
+                },
+            sleepDurations::add);
+
+    fn.setup();
+    fn.startBundle();
+    try {
+      // Buffered (1 < maxBatchRows=10) so flush is triggered inside finishBundle().
+      fn.processElement(MutationGroup.create(nodeMutation("exhaust-0", "v")));
+      fn.finishBundle();
+      fail("Expected SpannerException after retry exhaustion to propagate out of finishBundle");
+    } catch (SpannerException expected) {
+      assertEquals(ErrorCode.DEADLINE_EXCEEDED, expected.getErrorCode());
+    } finally {
+      fn.teardown();
+    }
+
+    // 1 initial attempt + 10 retries = 11 total attempts, 10 backoff sleeps capped at < 15_000ms
+    assertEquals(11, attempts.get());
+    assertEquals(10, sleepDurations.size());
+    assertTrue(
+        "Max backoff with jitter should be capped below 15000ms, got " + sleepDurations.get(9),
+        sleepDurations.get(9) >= 10_000L && sleepDurations.get(9) < 15_000L);
+  }
+
+  @Test
+  public void testNonRetryableSpannerException_failsImmediatelyWithoutRetry() {
+    final AtomicInteger attempts = new AtomicInteger(0);
+    final List<Long> sleepDurations = new CopyOnWriteArrayList<>();
+
+    AsyncSpannerWrite.AsyncWriteFn fn =
+        new AsyncSpannerWrite.AsyncWriteFn(
+            testConfig(),
+            /* maxBatchRows= */ 10,
+            /* maxBatchMutations= */ 1000,
+            /* maxBatchBytes= */ 1024 * 1024,
+            /* maxInFlight= */ 2,
+            cfg ->
+                new AsyncSpannerWrite.BatchWriter() {
+                  @Override
+                  public void writeBatch(List<Mutation> mutations) {
+                    attempts.incrementAndGet();
+                    throw SpannerExceptionFactory.newSpannerException(
+                        ErrorCode.INVALID_ARGUMENT, "invalid mutation column");
+                  }
+
+                  @Override
+                  public void close() {}
+                },
+            sleepDurations::add);
+
+    fn.setup();
+    fn.startBundle();
+    try {
+      fn.processElement(MutationGroup.create(nodeMutation("bad-arg", "v")));
+      fn.finishBundle();
+      fail("Expected non-retryable INVALID_ARGUMENT to propagate out of finishBundle");
+    } catch (SpannerException expected) {
+      assertEquals(ErrorCode.INVALID_ARGUMENT, expected.getErrorCode());
+    } finally {
+      fn.teardown();
+    }
+
+    assertEquals(1, attempts.get());
+    assertTrue("Non-retryable error must not sleep/retry", sleepDurations.isEmpty());
   }
 
   @Test

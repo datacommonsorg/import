@@ -509,7 +509,7 @@ public final class IncrementalTimeSeriesDiff {
               start < obsMutations.size();
               start += MAX_OBS_PER_MUTATION_GROUP) {
             int end = Math.min(start + MAX_OBS_PER_MUTATION_GROUP, obsMutations.size());
-            out.get(MUTATION_GROUP_TAG)
+            out.get(OVERFLOW_OBS_TAG)
                 .output(
                     KV.of(
                         pkStr,

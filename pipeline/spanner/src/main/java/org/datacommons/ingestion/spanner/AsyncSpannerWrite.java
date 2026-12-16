@@ -89,6 +89,14 @@ public class AsyncSpannerWrite
   private static final long INITIAL_RETRY_BACKOFF_MS = 100L;
   private static final long MAX_RETRY_BACKOFF_MS = 10_000L;
 
+  /** Package-private sleep seam for deterministic backoff unit tests. */
+  @FunctionalInterface
+  interface Sleeper extends Serializable {
+    void sleep(long millis) throws InterruptedException;
+  }
+
+  private static final Sleeper DEFAULT_SLEEPER = Thread::sleep;
+
   private final SpannerConfig spannerConfig;
   private final int maxBatchRows;
   private final int maxBatchMutations;
@@ -349,6 +357,7 @@ public class AsyncSpannerWrite
     private final long maxBatchBytes;
     private final int maxInFlight;
     private final BatchWriterFactory writerFactory;
+    private final Sleeper sleeper;
 
     private final Counter spannerWriteSuccess =
         Metrics.counter(AsyncSpannerWrite.class, "spanner_write_success");
@@ -384,12 +393,31 @@ public class AsyncSpannerWrite
         long maxBatchBytes,
         int maxInFlight,
         BatchWriterFactory writerFactory) {
+      this(
+          spannerConfig,
+          maxBatchRows,
+          maxBatchMutations,
+          maxBatchBytes,
+          maxInFlight,
+          writerFactory,
+          DEFAULT_SLEEPER);
+    }
+
+    AsyncWriteFn(
+        SpannerConfig spannerConfig,
+        int maxBatchRows,
+        int maxBatchMutations,
+        long maxBatchBytes,
+        int maxInFlight,
+        BatchWriterFactory writerFactory,
+        Sleeper sleeper) {
       this.spannerConfig = spannerConfig;
       this.maxBatchRows = maxBatchRows;
       this.maxBatchMutations = maxBatchMutations;
       this.maxBatchBytes = maxBatchBytes;
       this.maxInFlight = maxInFlight;
       this.writerFactory = writerFactory;
+      this.sleeper = sleeper != null ? sleeper : DEFAULT_SLEEPER;
     }
 
     @Setup
@@ -522,28 +550,36 @@ public class AsyncSpannerWrite
       final AtomicLong bundleFailureBatches = this.pendingFailureBatches;
       final ConcurrentLinkedQueue<Long> bundleLatencies = this.pendingLatenciesMs;
 
-      CompletableFuture<Void> future =
-          CompletableFuture.runAsync(
-              () -> {
-                try {
-                  writeWithAbortedRetry(batch);
-                  long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                  bundleSuccessBatches.incrementAndGet();
-                  bundleSuccessGroups.addAndGet(groupCount);
-                  bundleLatencies.add(elapsedMs);
-                } catch (Throwable t) {
-                  bundleFailureBatches.incrementAndGet();
-                  bundleError.compareAndSet(null, t);
-                  LOGGER.error(
-                      "Async Spanner write failed for batch of {} mutations ({} groups)",
-                      batch.size(),
-                      groupCount,
-                      t);
-                } finally {
-                  permits.release();
-                }
-              },
-              executor);
+      CompletableFuture<Void> future;
+      try {
+        future =
+            CompletableFuture.runAsync(
+                () -> {
+                  try {
+                    writeWithAbortedRetry(batch);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    bundleSuccessBatches.incrementAndGet();
+                    bundleSuccessGroups.addAndGet(groupCount);
+                    bundleLatencies.add(elapsedMs);
+                  } catch (Throwable t) {
+                    bundleFailureBatches.incrementAndGet();
+                    bundleError.compareAndSet(null, t);
+                    LOGGER.error(
+                        "Async Spanner write failed for batch of {} mutations ({} groups)",
+                        batch.size(),
+                        groupCount,
+                        t);
+                  } finally {
+                    permits.release();
+                  }
+                },
+                executor);
+      } catch (RuntimeException | Error submissionErr) {
+        permits.release();
+        bundleFailureBatches.incrementAndGet();
+        bundleError.compareAndSet(null, submissionErr);
+        throw submissionErr;
+      }
       inFlightFutures.add(future);
 
       // Periodically prune completed futures so memory stays O(maxInFlight) on large bundles.
@@ -584,7 +620,7 @@ public class AsyncSpannerWrite
                 MAX_TRANSIENT_RETRIES,
                 sleepMs);
             try {
-              Thread.sleep(sleepMs);
+              sleeper.sleep(sleepMs);
             } catch (InterruptedException ie) {
               Thread.currentThread().interrupt();
               throw e;

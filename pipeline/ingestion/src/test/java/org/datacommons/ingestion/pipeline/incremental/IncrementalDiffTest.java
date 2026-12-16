@@ -320,6 +320,79 @@ public class IncrementalDiffTest {
   }
 
   @Test
+  public void classifySeries_largeAppendOnlyRoutesOverflowObs() {
+    SpannerClient spanner = testSpannerClient();
+    NewTimeSeriesBundle base =
+        new NewTimeSeriesBundle(
+            tsRecord("V_APPEND_LARGE", "", "f1"), "geoId/06", List.of(new DateValue("2000", "0")));
+    ExistingTimeSeriesMeta oldMeta =
+        new ExistingTimeSeriesMeta(
+            "V_APPEND_LARGE",
+            "geoId/06",
+            "",
+            "f1",
+            base.getContentHash(),
+            base.getMaxDate());
+
+    int extraObs = IncrementalTimeSeriesDiff.MAX_OBS_PER_MUTATION_GROUP + 12;
+    List<DateValue> allObs = new ArrayList<>(1 + extraObs);
+    allObs.add(new DateValue("2000", "0"));
+    for (int i = 1; i <= extraObs; i++) {
+      allObs.add(new DateValue(String.format("%04d", 2000 + i), String.valueOf(i)));
+    }
+    NewTimeSeriesBundle appended =
+        new NewTimeSeriesBundle(tsRecord("V_APPEND_LARGE", "", "f1"), "geoId/06", allObs);
+
+    PCollection<KV<String, NewTimeSeriesBundle>> newPColl =
+        pipeline.apply(
+            "LargeAppendBundle",
+            Create.of(KV.of(appended.compositeKey(), appended))
+                .withCoder(
+                    KvCoder.of(
+                        StringUtf8Coder.of(), SerializableCoder.of(NewTimeSeriesBundle.class))));
+    PCollection<KV<String, ExistingTimeSeriesMeta>> oldPColl =
+        pipeline.apply(
+            "OldAppendMeta",
+            Create.of(KV.of(oldMeta.compositeKey(), oldMeta))
+                .withCoder(
+                    KvCoder.of(
+                        StringUtf8Coder.of(), SerializableCoder.of(ExistingTimeSeriesMeta.class))));
+
+    PCollectionTuple result =
+        IncrementalTimeSeriesDiff.classifySeries("test_append_large", spanner, newPColl, oldPColl);
+
+    PAssert.that(result.get(IncrementalTimeSeriesDiff.MUTATION_GROUP_TAG))
+        .satisfies(
+            groups -> {
+              int count = 0;
+              for (KV<String, MutationGroup> kv : groups) {
+                count++;
+                MutationGroup g = kv.getValue();
+                assertEquals("TimeSeries", g.primary().getTable());
+                assertEquals(
+                    IncrementalTimeSeriesDiff.MAX_OBS_PER_MUTATION_GROUP, g.attached().size());
+              }
+              assertEquals(1, count);
+              return null;
+            });
+
+    PAssert.that(result.get(IncrementalTimeSeriesDiff.OVERFLOW_OBS_TAG))
+        .satisfies(
+            groups -> {
+              int totalOverflowMutations = 0;
+              for (KV<String, MutationGroup> kv : groups) {
+                MutationGroup g = kv.getValue();
+                assertEquals("Observation", g.primary().getTable());
+                totalOverflowMutations += 1 + g.attached().size();
+              }
+              assertEquals(12, totalOverflowMutations);
+              return null;
+            });
+
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
   public void buildRevisedMutationGroups_colocatesParentWithObsUpsertsAndDeletes() {
     NewTimeSeriesBundle revised =
         new NewTimeSeriesBundle(
@@ -453,6 +526,38 @@ public class IncrementalDiffTest {
               return null;
             });
 
+    pipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void diffNodes_realNodeOverridesProvisionalInSameBatch() {
+    SpannerClient spanner = testSpannerClient();
+    Node provisional =
+        Node.builder().subjectId("geoId/06").types(List.of("ProvisionalNode")).build();
+    Node real =
+        Node.builder()
+            .subjectId("geoId/06")
+            .value("geoId/06")
+            .name("California")
+            .types(List.of("State"))
+            .build();
+    NodeRecord existing = NodeRecord.from(real);
+
+    PCollection<KV<String, Node>> newNodes =
+        pipeline.apply(
+            "NewDupNodes",
+            Create.of(
+                    KV.of(provisional.getSubjectId(), provisional),
+                    KV.of(real.getSubjectId(), real))
+                .withCoder(KvCoder.of(StringUtf8Coder.of(), Node.getCoder())));
+    PCollection<KV<String, NodeRecord>> oldNodes =
+        pipeline.apply(
+            "OldDupNodes",
+            Create.of(KV.of(existing.subjectId(), existing))
+                .withCoder(
+                    KvCoder.of(StringUtf8Coder.of(), SerializableCoder.of(NodeRecord.class))));
+
+    PAssert.that(IncrementalNodeDiff.diffNodes("dup", spanner, newNodes, oldNodes)).empty();
     pipeline.run().waitUntilFinish();
   }
 

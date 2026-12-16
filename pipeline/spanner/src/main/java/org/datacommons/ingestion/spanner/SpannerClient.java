@@ -53,7 +53,8 @@ public class SpannerClient implements Serializable {
   // Grouping factor 1 avoids SpannerIO.write()'s redundant GatherSortCreateBatches 1 GiB/thread
   // buffer since SpannerKeyRangePartition already groups and sorts by exact Spanner PK per bucket.
   static final int SPANNER_GROUPING_FACTOR = 1;
-  private static final int DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT = 8;
+  private static final int DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT =
+      AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).

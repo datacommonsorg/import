@@ -223,11 +223,13 @@ public class SpannerClientTest {
     assertEquals(1, SpannerClient.SPANNER_GROUPING_FACTOR);
     assertNotNull(spannerClient.getWriteTransform());
     assertTrue(spannerClient.isAsyncSpannerWrite());
-    assertEquals(8, spannerClient.getAsyncSpannerMaxInFlight());
+    assertEquals(2, AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT);
+    assertEquals(
+        AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT, spannerClient.getAsyncSpannerMaxInFlight());
     AsyncSpannerWrite asyncWrite = spannerClient.getAsyncWriteTransform();
     assertEquals(2000, asyncWrite.getMaxBatchRows());
     assertEquals(5000, asyncWrite.getMaxBatchMutations());
     assertEquals(1024L * 1024L, asyncWrite.getMaxBatchBytes());
-    assertEquals(8, asyncWrite.getMaxInFlight());
+    assertEquals(AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT, asyncWrite.getMaxInFlight());
   }
 }
