@@ -35,6 +35,8 @@ import org.apache.beam.sdk.coders.ListCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
+import org.apache.beam.sdk.metrics.Counter;
+import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.apache.beam.sdk.transforms.GroupIntoBatches;
@@ -88,7 +90,8 @@ public class SpannerRollbackPipeline implements Serializable {
   private static final String HISTORICAL_PROVENANCE_QUERY_TEMPLATE =
       "SELECT %s FROM %s WHERE provenance IN UNNEST(@provenances)";
   private static final String HISTORICAL_KV_QUERY_TEMPLATE =
-      "SELECT %s FROM KeyValueStore WHERE type = 'ProvenanceSummary' AND provenance IN UNNEST(@provenances)";
+      "SELECT %s FROM KeyValueStore WHERE type = 'ProvenanceSummary' AND provenance IN"
+          + " UNNEST(@provenances)";
   private static final String MODIFIED_NODES_QUERY =
       "SELECT subject_id FROM Node WHERE last_update_timestamp >= @tPre";
 
@@ -98,6 +101,20 @@ public class SpannerRollbackPipeline implements Serializable {
   public static final String TABLE_TIMESERIES = "TimeSeries";
   public static final String TABLE_OBSERVATION = "Observation";
   public static final String TABLE_KEY_VALUE_STORE = "KeyValueStore";
+
+  static final TupleTag<Mutation> LINKED_EDGE_RESTORE_TAG = new TupleTag<Mutation>() {};
+  static final TupleTag<Mutation> LINKED_EDGE_DELETE_TAG = new TupleTag<Mutation>() {};
+  static final TupleTag<Mutation> KV_RESTORE_TAG = new TupleTag<Mutation>() {};
+  static final TupleTag<Mutation> KV_DELETE_TAG = new TupleTag<Mutation>() {};
+
+  private static final TupleTag<LinkedEdgeRecord> PRE_LINKED_EDGE_TAG =
+      new TupleTag<LinkedEdgeRecord>() {};
+  private static final TupleTag<LinkedEdgeRecord> NOW_LINKED_EDGE_TAG =
+      new TupleTag<LinkedEdgeRecord>() {};
+  private static final TupleTag<KeyValueStoreRecord> PRE_KV_TAG =
+      new TupleTag<KeyValueStoreRecord>() {};
+  private static final TupleTag<KeyValueStoreRecord> NOW_KV_TAG =
+      new TupleTag<KeyValueStoreRecord>() {};
 
   public static final TupleTag<Mutation> RESTORE_NODES_TAG = ReconcileNodesFn.RESTORE_NODES_TAG;
   public static final TupleTag<Mutation> DELETE_NODES_TAG = ReconcileNodesFn.DELETE_NODES_TAG;
@@ -231,7 +248,8 @@ public class SpannerRollbackPipeline implements Serializable {
 
     // Track 3: Incremental LinkedEdge diff (when table exists)
     if (includeLinkedEdge) {
-      applyIncrementalLinkedEdgeDiff(pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
+      applyIncrementalLinkedEdgeDiff(
+          pipeline, spannerClient, tPre, targetProvenances, useDataBoost);
     }
 
     // Track 4: Incremental KeyValueStore diff
@@ -253,11 +271,6 @@ public class SpannerRollbackPipeline implements Serializable {
         Statement.newBuilder(query).bind("provenances").toStringArray(targetProvenances).build();
     SpannerIO.Read baseRead = spannerClient.getReadTransform(useDataBoost);
 
-    TupleTag<LinkedEdgeRecord> preTag = new TupleTag<LinkedEdgeRecord>() {};
-    TupleTag<LinkedEdgeRecord> nowTag = new TupleTag<LinkedEdgeRecord>() {};
-    TupleTag<Mutation> restoreTag = new TupleTag<Mutation>() {};
-    TupleTag<Mutation> deleteTag = new TupleTag<Mutation>() {};
-
     PCollection<KV<String, LinkedEdgeRecord>> preRows =
         pipeline
             .apply(
@@ -271,46 +284,29 @@ public class SpannerRollbackPipeline implements Serializable {
                 baseRead.withTimestampBound(TimestampBound.strong()).withQuery(stmt))
             .apply("KeyNowLinkedEdges", ParDo.of(new StructToLinkedEdgeKvFn()));
 
-    PCollectionTuple diff =
-        KeyedPCollectionTuple.of(preTag, preRows)
-            .and(nowTag, nowRows)
-            .apply("CoGroupRollbackLinkedEdges", CoGroupByKey.create())
-            .apply(
-                "DiffRollbackLinkedEdges",
-                ParDo.of(
-                        new DoFn<KV<String, CoGbkResult>, Mutation>() {
-                          @ProcessElement
-                          public void processElement(
-                              @Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
-                            CoGbkResult res = kv.getValue();
-                            LinkedEdgeRecord pre = null;
-                            for (LinkedEdgeRecord r : res.getAll(preTag)) {
-                              pre = r;
-                              break;
-                            }
-                            LinkedEdgeRecord now = null;
-                            for (LinkedEdgeRecord r : res.getAll(nowTag)) {
-                              now = r;
-                              break;
-                            }
-                            if (pre != null && now == null) {
-                              out.get(restoreTag).output(pre.toMutation(TABLE_LINKED_EDGE));
-                            } else if (pre == null && now != null) {
-                              com.google.cloud.spanner.Key pk =
-                                  com.google.cloud.spanner.Key.of(
-                                      now.predicate(),
-                                      now.ancestor(),
-                                      now.childType(),
-                                      now.child(),
-                                      now.provenance());
-                              out.get(deleteTag).output(Mutation.delete(TABLE_LINKED_EDGE, pk));
-                            }
-                          }
-                        })
-                    .withOutputTags(restoreTag, TupleTagList.of(deleteTag)));
+    PCollectionTuple diff = diffLinkedEdges(preRows, nowRows);
+    spannerClient.writeMutations(
+        pipeline, "WriteRestoredLinkedEdges", diff.get(LINKED_EDGE_RESTORE_TAG));
+    spannerClient.writeMutations(
+        pipeline, "WriteDeletedLinkedEdges", diff.get(LINKED_EDGE_DELETE_TAG));
+  }
 
-    spannerClient.writeMutations(pipeline, "WriteRestoredLinkedEdges", diff.get(restoreTag));
-    spannerClient.writeMutations(pipeline, "WriteDeletedLinkedEdges", diff.get(deleteTag));
+  /** Package-private for unit testing without Spanner I/O. */
+  static PCollectionTuple diffLinkedEdges(
+      PCollection<KV<String, LinkedEdgeRecord>> preRows,
+      PCollection<KV<String, LinkedEdgeRecord>> nowRows) {
+    return KeyedPCollectionTuple.of(PRE_LINKED_EDGE_TAG, preRows)
+        .and(NOW_LINKED_EDGE_TAG, nowRows)
+        .apply("CoGroupRollbackLinkedEdges", CoGroupByKey.create())
+        .apply(
+            "DiffRollbackLinkedEdges",
+            ParDo.of(new DiffRollbackLinkedEdgesFn())
+                .withOutputTags(LINKED_EDGE_RESTORE_TAG, TupleTagList.of(LINKED_EDGE_DELETE_TAG)));
+  }
+
+  static String linkedEdgeKey(LinkedEdgeRecord rec) {
+    return String.join(
+        "\u001f", rec.predicate(), rec.ancestor(), rec.childType(), rec.child(), rec.provenance());
   }
 
   private static final class StructToLinkedEdgeKvFn
@@ -319,15 +315,38 @@ public class SpannerRollbackPipeline implements Serializable {
     public void processElement(
         @Element Struct row, OutputReceiver<KV<String, LinkedEdgeRecord>> out) {
       LinkedEdgeRecord rec = LinkedEdgeRecord.from(row);
-      String k =
-          String.join(
-              "\u001f",
-              rec.predicate(),
-              rec.ancestor(),
-              rec.childType(),
-              rec.child(),
-              rec.provenance());
-      out.output(KV.of(k, rec));
+      out.output(KV.of(linkedEdgeKey(rec), rec));
+    }
+  }
+
+  private static final class DiffRollbackLinkedEdgesFn
+      extends DoFn<KV<String, CoGbkResult>, Mutation> {
+    private final Counter unchangedCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_linked_edge_unchanged");
+    private final Counter restoredCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_linked_edge_restored");
+    private final Counter deletedCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_linked_edge_deleted");
+
+    @ProcessElement
+    public void processElement(@Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
+      CoGbkResult res = kv.getValue();
+      LinkedEdgeRecord pre =
+          IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(PRE_LINKED_EDGE_TAG));
+      LinkedEdgeRecord now =
+          IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(NOW_LINKED_EDGE_TAG));
+      if (pre != null && now != null) {
+        unchangedCounter.inc();
+      } else if (pre != null) {
+        restoredCounter.inc();
+        out.get(LINKED_EDGE_RESTORE_TAG).output(pre.toMutation(TABLE_LINKED_EDGE));
+      } else if (now != null) {
+        deletedCounter.inc();
+        com.google.cloud.spanner.Key pk =
+            com.google.cloud.spanner.Key.of(
+                now.predicate(), now.ancestor(), now.childType(), now.child(), now.provenance());
+        out.get(LINKED_EDGE_DELETE_TAG).output(Mutation.delete(TABLE_LINKED_EDGE, pk));
+      }
     }
   }
 
@@ -343,11 +362,6 @@ public class SpannerRollbackPipeline implements Serializable {
         Statement.newBuilder(query).bind("provenances").toStringArray(targetProvenances).build();
     SpannerIO.Read baseRead = spannerClient.getReadTransform(useDataBoost);
 
-    TupleTag<KeyValueStoreRecord> preTag = new TupleTag<KeyValueStoreRecord>() {};
-    TupleTag<KeyValueStoreRecord> nowTag = new TupleTag<KeyValueStoreRecord>() {};
-    TupleTag<Mutation> restoreTag = new TupleTag<Mutation>() {};
-    TupleTag<Mutation> deleteTag = new TupleTag<Mutation>() {};
-
     PCollection<KV<String, KeyValueStoreRecord>> preRows =
         pipeline
             .apply(
@@ -361,42 +375,26 @@ public class SpannerRollbackPipeline implements Serializable {
                 baseRead.withTimestampBound(TimestampBound.strong()).withQuery(stmt))
             .apply("KeyNowKeyValueStore", ParDo.of(new StructToKvStoreKvFn()));
 
-    PCollectionTuple diff =
-        KeyedPCollectionTuple.of(preTag, preRows)
-            .and(nowTag, nowRows)
-            .apply("CoGroupRollbackKeyValueStore", CoGroupByKey.create())
-            .apply(
-                "DiffRollbackKeyValueStore",
-                ParDo.of(
-                        new DoFn<KV<String, CoGbkResult>, Mutation>() {
-                          @ProcessElement
-                          public void processElement(
-                              @Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
-                            CoGbkResult res = kv.getValue();
-                            KeyValueStoreRecord pre = null;
-                            for (KeyValueStoreRecord r : res.getAll(preTag)) {
-                              pre = r;
-                              break;
-                            }
-                            KeyValueStoreRecord now = null;
-                            for (KeyValueStoreRecord r : res.getAll(nowTag)) {
-                              now = r;
-                              break;
-                            }
-                            if (pre != null && !Objects.equals(pre, now)) {
-                              out.get(restoreTag).output(pre.toMutation(TABLE_KEY_VALUE_STORE));
-                            } else if (pre == null && now != null) {
-                              com.google.cloud.spanner.Key pk =
-                                  com.google.cloud.spanner.Key.of(
-                                      now.type(), now.key(), now.provenance());
-                              out.get(deleteTag).output(Mutation.delete(TABLE_KEY_VALUE_STORE, pk));
-                            }
-                          }
-                        })
-                    .withOutputTags(restoreTag, TupleTagList.of(deleteTag)));
+    PCollectionTuple diff = diffKeyValueStore(preRows, nowRows);
+    spannerClient.writeMutations(pipeline, "WriteRestoredKeyValueStore", diff.get(KV_RESTORE_TAG));
+    spannerClient.writeMutations(pipeline, "WriteDeletedKeyValueStore", diff.get(KV_DELETE_TAG));
+  }
 
-    spannerClient.writeMutations(pipeline, "WriteRestoredKeyValueStore", diff.get(restoreTag));
-    spannerClient.writeMutations(pipeline, "WriteDeletedKeyValueStore", diff.get(deleteTag));
+  /** Package-private for unit testing without Spanner I/O. */
+  static PCollectionTuple diffKeyValueStore(
+      PCollection<KV<String, KeyValueStoreRecord>> preRows,
+      PCollection<KV<String, KeyValueStoreRecord>> nowRows) {
+    return KeyedPCollectionTuple.of(PRE_KV_TAG, preRows)
+        .and(NOW_KV_TAG, nowRows)
+        .apply("CoGroupRollbackKeyValueStore", CoGroupByKey.create())
+        .apply(
+            "DiffRollbackKeyValueStore",
+            ParDo.of(new DiffRollbackKeyValueStoreFn())
+                .withOutputTags(KV_RESTORE_TAG, TupleTagList.of(KV_DELETE_TAG)));
+  }
+
+  static String kvStoreKey(KeyValueStoreRecord rec) {
+    return String.join("\u001f", rec.type(), rec.key(), rec.provenance());
   }
 
   private static final class StructToKvStoreKvFn
@@ -405,8 +403,35 @@ public class SpannerRollbackPipeline implements Serializable {
     public void processElement(
         @Element Struct row, OutputReceiver<KV<String, KeyValueStoreRecord>> out) {
       KeyValueStoreRecord rec = KeyValueStoreRecord.from(row);
-      String k = String.join("\u001f", rec.type(), rec.key(), rec.provenance());
-      out.output(KV.of(k, rec));
+      out.output(KV.of(kvStoreKey(rec), rec));
+    }
+  }
+
+  private static final class DiffRollbackKeyValueStoreFn
+      extends DoFn<KV<String, CoGbkResult>, Mutation> {
+    private final Counter unchangedCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_kv_unchanged");
+    private final Counter restoredCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_kv_restored");
+    private final Counter deletedCounter =
+        Metrics.counter(SpannerRollbackPipeline.class, "rollback_kv_deleted");
+
+    @ProcessElement
+    public void processElement(@Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
+      CoGbkResult res = kv.getValue();
+      KeyValueStoreRecord pre = IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(PRE_KV_TAG));
+      KeyValueStoreRecord now = IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(NOW_KV_TAG));
+      if (pre != null && Objects.equals(pre, now)) {
+        unchangedCounter.inc();
+      } else if (pre != null) {
+        restoredCounter.inc();
+        out.get(KV_RESTORE_TAG).output(pre.toMutation(TABLE_KEY_VALUE_STORE));
+      } else if (now != null) {
+        deletedCounter.inc();
+        com.google.cloud.spanner.Key pk =
+            com.google.cloud.spanner.Key.of(now.type(), now.key(), now.provenance());
+        out.get(KV_DELETE_TAG).output(Mutation.delete(TABLE_KEY_VALUE_STORE, pk));
+      }
     }
   }
 

@@ -25,11 +25,11 @@ import com.google.cloud.spanner.SpannerException;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.TimestampBound;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Stream;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
@@ -71,9 +71,15 @@ import org.datacommons.ingestion.spanner.model.TimeSeriesRecord;
  *   <li>Modified after {@code T_pre} ({@code pre != null, now != null, pre.hash != now.hash}):
  *       batched PK read on {@code TimeSeries} at {@code T_pre} + {@code KeyRange.prefix} read on
  *       {@code Observation} at {@code T_pre} and {@code NOW}, emitting exact per-date
- *       inserts/updates/deletes plus the restored {@code TimeSeries} row ({@code content_hash},
- *       {@code max_date}).
+ *       inserts/updates/deletes plus the restored {@code TimeSeries} row.
  * </ol>
+ *
+ * <p>Write ordering for crash/retry safety: {@code TimeSeries} rows are first written with {@code
+ * content_hash = NULL} and {@code max_date = NULL} before {@code Observation} writes/deletes run,
+ * and the historical {@code content_hash}/{@code max_date} columns are finalized only after all
+ * child {@code Observation} mutations succeed. If the pipeline fails mid-flight, {@code
+ * content_hash} remains {@code NULL} so both rollback retries and subsequent incremental ingestion
+ * runs reconcile the series rather than treating it as unchanged.
  */
 public final class IncrementalTimeSeriesRollbackDiff {
   private static final int SERIES_READ_BATCH_SIZE = 200;
@@ -93,6 +99,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
       new TupleTag<ExistingTimeSeriesMeta>() {};
 
   public static final TupleTag<Mutation> TS_WRITE_TAG = new TupleTag<Mutation>() {};
+  public static final TupleTag<Mutation> TS_FINALIZE_HASH_TAG = new TupleTag<Mutation>() {};
   public static final TupleTag<Mutation> TS_DELETE_TAG = new TupleTag<Mutation>() {};
   public static final TupleTag<Mutation> OBS_WRITE_TAG = new TupleTag<Mutation>() {};
   public static final TupleTag<Mutation> OBS_DELETE_TAG = new TupleTag<Mutation>() {};
@@ -116,6 +123,10 @@ public final class IncrementalTimeSeriesRollbackDiff {
       Timestamp tPre,
       List<String> targetProvenances,
       boolean useDataBoost) {
+    if (targetProvenances == null || targetProvenances.isEmpty()) {
+      throw new IllegalArgumentException(
+          "targetProvenances must be non-empty for incremental TimeSeries rollback.");
+    }
     String sql =
         spannerClient.formatPartitionQuery(
             "SELECT %s, %s, %s, %s, %s, %s FROM %s WHERE %s IN UNNEST(@provenances)",
@@ -161,7 +172,8 @@ public final class IncrementalTimeSeriesRollbackDiff {
             .apply(
                 "RestoreDeletedSeries",
                 ParDo.of(new RestoreDeletedSeriesFn(spannerClient, tPre))
-                    .withOutputTags(TS_WRITE_TAG, TupleTagList.of(OBS_WRITE_TAG)));
+                    .withOutputTags(
+                        TS_WRITE_TAG, TupleTagList.of(OBS_WRITE_TAG).and(TS_FINALIZE_HASH_TAG)));
 
     PCollectionTuple reconciledModified =
         classified
@@ -171,7 +183,10 @@ public final class IncrementalTimeSeriesRollbackDiff {
                 "ReconcileModifiedSeries",
                 ParDo.of(new ReconcileModifiedSeriesFn(spannerClient, tPre))
                     .withOutputTags(
-                        TS_WRITE_TAG, TupleTagList.of(OBS_WRITE_TAG).and(OBS_DELETE_TAG)));
+                        TS_WRITE_TAG,
+                        TupleTagList.of(OBS_WRITE_TAG)
+                            .and(OBS_DELETE_TAG)
+                            .and(TS_FINALIZE_HASH_TAG)));
 
     PCollection<Mutation> allTsWrites =
         PCollectionList.of(restoredDeleted.get(TS_WRITE_TAG))
@@ -181,22 +196,42 @@ public final class IncrementalTimeSeriesRollbackDiff {
         PCollectionList.of(restoredDeleted.get(OBS_WRITE_TAG))
             .and(reconciledModified.get(OBS_WRITE_TAG))
             .apply("FlattenRollbackObsWrites", Flatten.pCollections());
+    PCollection<Mutation> allTsFinalizeWrites =
+        PCollectionList.of(restoredDeleted.get(TS_FINALIZE_HASH_TAG))
+            .and(reconciledModified.get(TS_FINALIZE_HASH_TAG))
+            .apply("FlattenRollbackTsFinalizeWrites", Flatten.pCollections());
 
-    // Write parent TimeSeries rows before interleaved Observation children.
+    // Step 1: Write parent TimeSeries rows with NULL content_hash/max_date so interleaved
+    // Observation children have a parent and mid-flight failures always re-reconcile on retry.
     SpannerWriteResult writtenTs =
         spannerClient.writeMutations(pipeline, "WriteIncrementalRollbackTimeSeries", allTsWrites);
+
+    // Step 2: Write/delete child Observations once parent TimeSeries rows/hash-clears commit.
     PCollection<Mutation> waitingObsWrites =
         allObsWrites.apply("RollbackObsWaitOnTs", Wait.on(writtenTs.getOutput()));
-    spannerClient.writeMutations(
-        pipeline, "WriteIncrementalRollbackObservations", waitingObsWrites);
+    SpannerWriteResult writtenObsWrites =
+        spannerClient.writeMutations(
+            pipeline, "WriteIncrementalRollbackObservations", waitingObsWrites);
 
-    // Deletes operate on disjoint series/dates and run in parallel.
+    PCollection<Mutation> waitingObsDeletes =
+        reconciledModified
+            .get(OBS_DELETE_TAG)
+            .apply("RollbackObsDeletesWaitOnTs", Wait.on(writtenTs.getOutput()));
+    SpannerWriteResult writtenObsDeletes =
+        spannerClient.writeMutations(
+            pipeline, "DeleteIncrementalRollbackObservations", waitingObsDeletes);
+
+    // Step 3: Defer restoring content_hash/max_date until all Observation writes & deletes commit.
+    PCollection<Mutation> waitingTsFinalize =
+        allTsFinalizeWrites
+            .apply("WaitOnObsWritesForTsFinalize", Wait.on(writtenObsWrites.getOutput()))
+            .apply("WaitOnObsDeletesForTsFinalize", Wait.on(writtenObsDeletes.getOutput()));
+    spannerClient.writeMutations(
+        pipeline, "FinalizeIncrementalRollbackTimeSeriesHash", waitingTsFinalize);
+
+    // Post-T_pre TimeSeries deletions operate on disjoint series and cascade to Observations.
     spannerClient.writeMutations(
         pipeline, "DeleteIncrementalRollbackTimeSeries", classified.get(TS_DELETE_TAG));
-    spannerClient.writeMutations(
-        pipeline,
-        "DeleteIncrementalRollbackObservations",
-        reconciledModified.get(OBS_DELETE_TAG));
   }
 
   /** Package-private for unit testing the 4-case classifier without Spanner I/O. */
@@ -211,8 +246,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
             "ClassifyRollbackTimeSeries",
             ParDo.of(new ClassifyRollbackTimeSeriesFn(spannerClient))
                 .withOutputTags(
-                    TS_DELETE_TAG,
-                    TupleTagList.of(DELETED_SERIES_TAG).and(MODIFIED_SERIES_TAG)));
+                    TS_DELETE_TAG, TupleTagList.of(DELETED_SERIES_TAG).and(MODIFIED_SERIES_TAG)));
   }
 
   private static final class StructToMetaFn
@@ -255,16 +289,10 @@ public final class IncrementalTimeSeriesRollbackDiff {
     @ProcessElement
     public void processElement(@Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
       CoGbkResult res = kv.getValue();
-      ExistingTimeSeriesMeta pre = null;
-      for (ExistingTimeSeriesMeta m : res.getAll(PRE_META_TAG)) {
-        pre = m;
-        break;
-      }
-      ExistingTimeSeriesMeta now = null;
-      for (ExistingTimeSeriesMeta m : res.getAll(NOW_META_TAG)) {
-        now = m;
-        break;
-      }
+      ExistingTimeSeriesMeta pre =
+          IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(PRE_META_TAG));
+      ExistingTimeSeriesMeta now =
+          IncrementalEdgeRollbackDiff.firstOrNull(res.getAll(NOW_META_TAG));
 
       // Case 2: Added after T_pre -> delete TimeSeries (ON DELETE CASCADE drops Observations)
       if (pre == null) {
@@ -305,8 +333,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
    * Restores {@code TimeSeries} rows and all interleaved {@code Observation} rows that existed at
    * {@code T_pre} but were deleted before {@code NOW}.
    */
-  static final class RestoreDeletedSeriesFn
-      extends DoFn<List<ExistingTimeSeriesMeta>, Mutation> {
+  static final class RestoreDeletedSeriesFn extends DoFn<List<ExistingTimeSeriesMeta>, Mutation> {
     private final SpannerClient spannerClient;
     private final com.google.cloud.Timestamp tPre;
     private final Counter restoredCounter =
@@ -348,12 +375,9 @@ public final class IncrementalTimeSeriesRollbackDiff {
       Map<String, TimeSeriesSnapshot> preSeries =
           readTimeSeriesSnapshots(dbClient, tsTable, toTimeSeriesKeySet(batch), preBound, tPre);
       for (ExistingTimeSeriesMeta meta : batch) {
-        TimeSeriesSnapshot snap = preSeries.get(meta.compositeKey());
-        if (snap != null) {
-          restoredCounter.inc();
-          out.get(TS_WRITE_TAG)
-              .output(snap.record().toMutationWithHash(tsTable, snap.contentHash(), snap.maxDate()));
-        }
+        TimeSeriesSnapshot snap = requireSnapshot(preSeries, meta, tsTable, tPre);
+        restoredCounter.inc();
+        emitDeferredHashTimeSeriesWrites(snap, tsTable, out);
       }
 
       try (ResultSet rs =
@@ -370,12 +394,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
               .output(ObservationRecord.from(rs.getCurrentRowAsStruct()).toMutation(obsTable));
         }
       } catch (SpannerException e) {
-        throw new IllegalStateException(
-            String.format(
-                "Failed historical read on '%s' at T_pre (%s). "
-                    + "Verify that T_pre is within Spanner's version retention period.",
-                obsTable, tPre),
-            e);
+        throw historicalReadException(obsTable, preBound, tPre, e);
       }
     }
   }
@@ -433,16 +452,14 @@ public final class IncrementalTimeSeriesRollbackDiff {
       Map<String, Map<String, String>> preObsBySeries =
           readObservationsBySeries(dbClient, obsTable, obsPrefixKeys, preBound, tPre);
       Map<String, Map<String, String>> nowObsBySeries =
-          readObservationsBySeries(dbClient, obsTable, obsPrefixKeys, TimestampBound.strong(), tPre);
+          readObservationsBySeries(
+              dbClient, obsTable, obsPrefixKeys, TimestampBound.strong(), tPre);
 
       for (ExistingTimeSeriesMeta meta : batch) {
         String key = meta.compositeKey();
-        TimeSeriesSnapshot snap = preSeries.get(key);
-        if (snap != null) {
-          reconciledCounter.inc();
-          out.get(TS_WRITE_TAG)
-              .output(snap.record().toMutationWithHash(tsTable, snap.contentHash(), snap.maxDate()));
-        }
+        TimeSeriesSnapshot snap = requireSnapshot(preSeries, meta, tsTable, tPre);
+        reconciledCounter.inc();
+        emitDeferredHashTimeSeriesWrites(snap, tsTable, out);
 
         Map<String, String> preDates = preObsBySeries.getOrDefault(key, Map.of());
         Map<String, String> nowDates = nowObsBySeries.getOrDefault(key, Map.of());
@@ -451,7 +468,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
           String date = entry.getKey();
           String preVal = entry.getValue();
           String nowVal = nowDates.get(date);
-          if (nowVal == null || !nowVal.equals(preVal)) {
+          if (!nowDates.containsKey(date) || !Objects.equals(nowVal, preVal)) {
             obsWrittenCounter.inc();
             out.get(OBS_WRITE_TAG)
                 .output(
@@ -483,12 +500,42 @@ public final class IncrementalTimeSeriesRollbackDiff {
     }
   }
 
-  private static Map<String, TimeSeriesSnapshot> readTimeSeriesSnapshots(
-      DatabaseClient dbClient,
+  private static TimeSeriesSnapshot requireSnapshot(
+      Map<String, TimeSeriesSnapshot> preSeries,
+      ExistingTimeSeriesMeta meta,
       String tsTable,
-      KeySet keys,
-      TimestampBound bound,
       Timestamp tPre) {
+    TimeSeriesSnapshot snap = preSeries.get(meta.compositeKey());
+    if (snap == null) {
+      throw new IllegalStateException(
+          String.format(
+              "Missing historical '%s' snapshot at T_pre (%s) for series key '%s'.",
+              tsTable, tPre, meta.compositeKey()));
+    }
+    return snap;
+  }
+
+  private static void emitDeferredHashTimeSeriesWrites(
+      TimeSeriesSnapshot snap, String tsTable, DoFn.MultiOutputReceiver out) {
+    out.get(TS_WRITE_TAG).output(snap.record().toMutationWithHash(tsTable, null, null));
+    if (snap.contentHash() != null || snap.maxDate() != null) {
+      out.get(TS_FINALIZE_HASH_TAG)
+          .output(snap.record().toMutationWithHash(tsTable, snap.contentHash(), snap.maxDate()));
+    }
+  }
+
+  private static IllegalStateException historicalReadException(
+      String table, TimestampBound bound, Timestamp tPre, SpannerException e) {
+    return new IllegalStateException(
+        String.format(
+            "Failed read on '%s' (bound=%s, T_pre=%s). "
+                + "Verify that T_pre is within Spanner's version retention period.",
+            table, bound, tPre),
+        e);
+  }
+
+  private static Map<String, TimeSeriesSnapshot> readTimeSeriesSnapshots(
+      DatabaseClient dbClient, String tsTable, KeySet keys, TimestampBound bound, Timestamp tPre) {
     Map<String, TimeSeriesSnapshot> result = new HashMap<>();
     try (ResultSet rs =
         dbClient
@@ -514,12 +561,7 @@ public final class IncrementalTimeSeriesRollbackDiff {
         result.put(key, new TimeSeriesSnapshot(rec, hash, maxDate));
       }
     } catch (SpannerException e) {
-      throw new IllegalStateException(
-          String.format(
-              "Failed historical read on '%s' at T_pre (%s). "
-                  + "Verify that T_pre is within Spanner's version retention period.",
-              tsTable, tPre),
-          e);
+      throw historicalReadException(tsTable, bound, tPre, e);
     }
     return result;
   }
@@ -534,7 +576,8 @@ public final class IncrementalTimeSeriesRollbackDiff {
     try (ResultSet rs =
         dbClient
             .singleUse(bound)
-            .read(obsTable, prefixKeys, ObservationRecord.READ_COLUMNS, SpannerClient.LOW_PRIORITY)) {
+            .read(
+                obsTable, prefixKeys, ObservationRecord.READ_COLUMNS, SpannerClient.LOW_PRIORITY)) {
       while (rs.next()) {
         String sk =
             TimeSeriesRecord.compositeKey(
@@ -542,15 +585,16 @@ public final class IncrementalTimeSeriesRollbackDiff {
                 rs.getString(ObservationRecord.COL_ENTITY1),
                 rs.getString(ObservationRecord.COL_EXTRA_ENTITIES_ID),
                 rs.getString(ObservationRecord.COL_FACET_ID));
+        String val =
+            rs.isNull(ObservationRecord.COL_VALUE)
+                ? null
+                : rs.getString(ObservationRecord.COL_VALUE);
         bySeries
             .computeIfAbsent(sk, k -> new HashMap<>())
-            .put(rs.getString(ObservationRecord.COL_DATE), rs.getString(ObservationRecord.COL_VALUE));
+            .put(rs.getString(ObservationRecord.COL_DATE), val);
       }
     } catch (SpannerException e) {
-      throw new IllegalStateException(
-          String.format(
-              "Failed observation read on '%s' (bound=%s, T_pre=%s).", obsTable, bound, tPre),
-          e);
+      throw historicalReadException(obsTable, bound, tPre, e);
     }
     return bySeries;
   }
@@ -571,7 +615,10 @@ public final class IncrementalTimeSeriesRollbackDiff {
       builder.addRange(
           KeyRange.prefix(
               com.google.cloud.spanner.Key.of(
-                  m.getVariableMeasured(), m.getEntity1(), m.getExtraEntitiesId(), m.getFacetId())));
+                  m.getVariableMeasured(),
+                  m.getEntity1(),
+                  m.getExtraEntitiesId(),
+                  m.getFacetId())));
     }
     return builder.build();
   }

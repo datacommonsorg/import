@@ -16,6 +16,7 @@ package org.datacommons.ingestion.pipeline.rollback;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -67,6 +68,8 @@ import org.datacommons.ingestion.pipeline.RollbackPipelineOptions;
 import org.datacommons.ingestion.pipeline.incremental.ExistingTimeSeriesMeta;
 import org.datacommons.ingestion.spanner.SpannerClient;
 import org.datacommons.ingestion.spanner.model.EdgeRecord;
+import org.datacommons.ingestion.spanner.model.KeyValueStoreRecord;
+import org.datacommons.ingestion.spanner.model.LinkedEdgeRecord;
 import org.datacommons.ingestion.spanner.model.NodeRecord;
 import org.datacommons.ingestion.spanner.model.ObservationRecord;
 import org.datacommons.ingestion.spanner.model.TimeSeriesRecord;
@@ -193,8 +196,7 @@ public class IncrementalRollbackTest {
 
     assertEquals(
         1L,
-        counterValue(
-            runResult, IncrementalTimeSeriesRollbackDiff.class, "rollback_ts_unchanged"));
+        counterValue(runResult, IncrementalTimeSeriesRollbackDiff.class, "rollback_ts_unchanged"));
     assertEquals(
         1L,
         counterValue(runResult, IncrementalTimeSeriesRollbackDiff.class, "rollback_ts_deleted"));
@@ -208,11 +210,20 @@ public class IncrementalRollbackTest {
     when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
 
     Struct tsRow =
-        tsStruct("V_DEL", "geoId/06", "", "f1", "{\"entity1\":\"geoId/06\"}", "{\"p\":1}", preHash, "2021");
+        tsStruct(
+            "V_DEL",
+            "geoId/06",
+            "",
+            "f1",
+            "{\"entity1\":\"geoId/06\"}",
+            "{\"p\":1}",
+            preHash,
+            "2021");
     Struct obs2020 = obsStruct("V_DEL", "geoId/06", "", "f1", "2020", "10");
     Struct obs2021 = obsStruct("V_DEL", "geoId/06", "", "f1", "2021", "20");
 
-    when(preReadCtx.read(eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
         .thenReturn(ResultSets.forRows(tsStructType(), List.of(tsRow)));
     when(preReadCtx.read(
             eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
@@ -228,17 +239,26 @@ public class IncrementalRollbackTest {
         new ExistingTimeSeriesMeta("V_DEL", "geoId/06", "", "f1", preHash, "2021");
     fn.processElement(List.of(deletedMeta), out);
 
+    // Step 1: Parent TimeSeries written with NULL content_hash/max_date before Observations.
     List<Mutation> tsWrites = out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_WRITE_TAG);
-    List<Mutation> obsWrites = out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG);
-
     assertEquals(1, tsWrites.size());
     Mutation tsMut = tsWrites.get(0);
     assertEquals(Mutation.Op.INSERT_OR_UPDATE, tsMut.getOperation());
     assertEquals("TimeSeries", tsMut.getTable());
-    assertEquals(
-        ByteArray.copyFrom(preHash), tsMut.asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).getBytes());
-    assertEquals("2021", tsMut.asMap().get(TimeSeriesRecord.COL_MAX_DATE).getString());
+    assertTrue(tsMut.asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).isNull());
+    assertTrue(tsMut.asMap().get(TimeSeriesRecord.COL_MAX_DATE).isNull());
 
+    // Step 3 (deferred): content_hash and max_date restored after Observation writes commit.
+    List<Mutation> tsFinalizes =
+        out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_FINALIZE_HASH_TAG);
+    assertEquals(1, tsFinalizes.size());
+    Mutation finalizeMut = tsFinalizes.get(0);
+    assertEquals(
+        ByteArray.copyFrom(preHash),
+        finalizeMut.asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).getBytes());
+    assertEquals("2021", finalizeMut.asMap().get(TimeSeriesRecord.COL_MAX_DATE).getString());
+
+    List<Mutation> obsWrites = out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG);
     assertEquals(2, obsWrites.size());
     Map<String, String> restoredDates = new HashMap<>();
     for (Mutation m : obsWrites) {
@@ -252,6 +272,59 @@ public class IncrementalRollbackTest {
   }
 
   @Test
+  public void restoreDeletedSeries_legacyNullHash_skipsFinalizeMutation() {
+    DatabaseClient dbClient = mock(DatabaseClient.class);
+    ReadContext preReadCtx = mock(ReadContext.class);
+    when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
+
+    Struct tsRow =
+        tsStruct(
+            "V_LEG", "geoId/06", "", "f1", "{\"entity1\":\"geoId/06\"}", "{\"p\":1}", null, null);
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(tsStructType(), List.of(tsRow)));
+    when(preReadCtx.read(
+            eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(
+            ResultSets.forRows(
+                obsStructType(), List.of(obsStruct("V_LEG", "geoId/06", "", "f1", "2020", "10"))));
+
+    FakeSpannerClient spanner = new FakeSpannerClient(dbClient);
+    IncrementalTimeSeriesRollbackDiff.RestoreDeletedSeriesFn fn =
+        new IncrementalTimeSeriesRollbackDiff.RestoreDeletedSeriesFn(spanner, T_PRE);
+    fn.setup();
+
+    CapturingMultiOutputReceiver out = new CapturingMultiOutputReceiver();
+    fn.processElement(
+        List.of(new ExistingTimeSeriesMeta("V_LEG", "geoId/06", "", "f1", null, null)), out);
+
+    assertEquals(1, out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_WRITE_TAG).size());
+    assertEquals(1, out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG).size());
+    assertTrue(out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_FINALIZE_HASH_TAG).isEmpty());
+  }
+
+  @Test
+  public void restoreDeletedSeries_missingSnapshot_throwsIllegalState() {
+    DatabaseClient dbClient = mock(DatabaseClient.class);
+    ReadContext preReadCtx = mock(ReadContext.class);
+    when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(tsStructType(), List.of()));
+
+    FakeSpannerClient spanner = new FakeSpannerClient(dbClient);
+    IncrementalTimeSeriesRollbackDiff.RestoreDeletedSeriesFn fn =
+        new IncrementalTimeSeriesRollbackDiff.RestoreDeletedSeriesFn(spanner, T_PRE);
+    fn.setup();
+
+    CapturingMultiOutputReceiver out = new CapturingMultiOutputReceiver();
+    ExistingTimeSeriesMeta missing =
+        new ExistingTimeSeriesMeta("V_MISSING", "geoId/06", "", "f1", null, null);
+    assertThrows(IllegalStateException.class, () -> fn.processElement(List.of(missing), out));
+    assertTrue(out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG).isEmpty());
+  }
+
+  @Test
   public void reconcileModifiedSeries_emitsExactPerDateDiffAndRestoresTimeSeries() {
     byte[] preHash = new byte[] {11, 22, 33};
     DatabaseClient dbClient = mock(DatabaseClient.class);
@@ -262,7 +335,14 @@ public class IncrementalRollbackTest {
 
     Struct tsRow =
         tsStruct(
-            "V_MOD", "geoId/06", "", "f1", "{\"entity1\":\"geoId/06\"}", "{\"p\":1}", preHash, "2021");
+            "V_MOD",
+            "geoId/06",
+            "",
+            "f1",
+            "{\"entity1\":\"geoId/06\"}",
+            "{\"p\":1}",
+            preHash,
+            "2021");
     // T_pre had 2019=5 (deleted at NOW), 2020=10 (unchanged), 2021=20 (corrupted to 99 at NOW)
     ResultSet preObsRs =
         ResultSets.forRows(
@@ -280,7 +360,8 @@ public class IncrementalRollbackTest {
                 obsStruct("V_MOD", "geoId/06", "", "f1", "2021", "99"),
                 obsStruct("V_MOD", "geoId/06", "", "f1", "2022", "30")));
 
-    when(preReadCtx.read(eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
         .thenReturn(ResultSets.forRows(tsStructType(), List.of(tsRow)));
     when(preReadCtx.read(
             eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
@@ -299,13 +380,20 @@ public class IncrementalRollbackTest {
         new ExistingTimeSeriesMeta("V_MOD", "geoId/06", "", "f1", preHash, "2021");
     fn.processElement(List.of(modMeta), out);
 
-    // 1 TimeSeries restore mutation with T_pre content_hash and max_date
+    // Step 1: TimeSeries written with NULL content_hash/max_date before Observations reconcile.
     List<Mutation> tsWrites = out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_WRITE_TAG);
     assertEquals(1, tsWrites.size());
+    assertTrue(tsWrites.get(0).asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).isNull());
+    assertTrue(tsWrites.get(0).asMap().get(TimeSeriesRecord.COL_MAX_DATE).isNull());
+
+    // Step 3 (deferred): T_pre content_hash and max_date restored after Observation diff commits.
+    List<Mutation> tsFinalizes =
+        out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_FINALIZE_HASH_TAG);
+    assertEquals(1, tsFinalizes.size());
     assertEquals(
         ByteArray.copyFrom(preHash),
-        tsWrites.get(0).asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).getBytes());
-    assertEquals("2021", tsWrites.get(0).asMap().get(TimeSeriesRecord.COL_MAX_DATE).getString());
+        tsFinalizes.get(0).asMap().get(TimeSeriesRecord.COL_CONTENT_HASH).getBytes());
+    assertEquals("2021", tsFinalizes.get(0).asMap().get(TimeSeriesRecord.COL_MAX_DATE).getString());
 
     // Exactly 2 Observation writes (2019=5 restored, 2021=20 reverted); 2020=10 untouched!
     List<Mutation> obsWrites = out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG);
@@ -326,6 +414,74 @@ public class IncrementalRollbackTest {
     assertEquals(
         KeySet.singleKey(Key.of("V_MOD", "geoId/06", "", "f1", "2022")),
         obsDeletes.get(0).getKeySet());
+  }
+
+  @Test
+  public void reconcileModifiedSeries_identicalObservations_emitsZeroObservationMutations() {
+    DatabaseClient dbClient = mock(DatabaseClient.class);
+    ReadContext preReadCtx = mock(ReadContext.class);
+    ReadContext nowReadCtx = mock(ReadContext.class);
+    when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
+    when(dbClient.singleUse(TimestampBound.strong())).thenReturn(nowReadCtx);
+
+    Struct tsRow =
+        tsStruct(
+            "V_LEG", "geoId/06", "", "f1", "{\"entity1\":\"geoId/06\"}", "{\"p\":1}", null, null);
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(tsStructType(), List.of(tsRow)));
+    when(preReadCtx.read(
+            eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(
+            ResultSets.forRows(
+                obsStructType(), List.of(obsStruct("V_LEG", "geoId/06", "", "f1", "2020", "10"))));
+    when(nowReadCtx.read(
+            eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(
+            ResultSets.forRows(
+                obsStructType(), List.of(obsStruct("V_LEG", "geoId/06", "", "f1", "2020", "10"))));
+
+    FakeSpannerClient spanner = new FakeSpannerClient(dbClient);
+    IncrementalTimeSeriesRollbackDiff.ReconcileModifiedSeriesFn fn =
+        new IncrementalTimeSeriesRollbackDiff.ReconcileModifiedSeriesFn(spanner, T_PRE);
+    fn.setup();
+
+    CapturingMultiOutputReceiver out = new CapturingMultiOutputReceiver();
+    fn.processElement(
+        List.of(new ExistingTimeSeriesMeta("V_LEG", "geoId/06", "", "f1", null, null)), out);
+
+    assertEquals(1, out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_WRITE_TAG).size());
+    assertTrue(out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_WRITE_TAG).isEmpty());
+    assertTrue(out.getOutputs(IncrementalTimeSeriesRollbackDiff.OBS_DELETE_TAG).isEmpty());
+    assertTrue(out.getOutputs(IncrementalTimeSeriesRollbackDiff.TS_FINALIZE_HASH_TAG).isEmpty());
+  }
+
+  @Test
+  public void reconcileModifiedSeries_missingSnapshot_throwsIllegalState() {
+    DatabaseClient dbClient = mock(DatabaseClient.class);
+    ReadContext preReadCtx = mock(ReadContext.class);
+    ReadContext nowReadCtx = mock(ReadContext.class);
+    when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
+    when(dbClient.singleUse(TimestampBound.strong())).thenReturn(nowReadCtx);
+    when(preReadCtx.read(
+            eq("TimeSeries"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(tsStructType(), List.of()));
+    when(preReadCtx.read(
+            eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(obsStructType(), List.of()));
+    when(nowReadCtx.read(
+            eq("Observation"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(obsStructType(), List.of()));
+
+    FakeSpannerClient spanner = new FakeSpannerClient(dbClient);
+    IncrementalTimeSeriesRollbackDiff.ReconcileModifiedSeriesFn fn =
+        new IncrementalTimeSeriesRollbackDiff.ReconcileModifiedSeriesFn(spanner, T_PRE);
+    fn.setup();
+
+    CapturingMultiOutputReceiver out = new CapturingMultiOutputReceiver();
+    ExistingTimeSeriesMeta missing =
+        new ExistingTimeSeriesMeta("V_MISSING", "geoId/06", "", "f1", null, null);
+    assertThrows(IllegalStateException.class, () -> fn.processElement(List.of(missing), out));
   }
 
   @Test
@@ -434,7 +590,214 @@ public class IncrementalRollbackTest {
   }
 
   @Test
+  public void reconcileNodes_missingAtNowAndLegacyMode_restoresNodes() {
+    DatabaseClient dbClient = mock(DatabaseClient.class);
+    ReadContext preReadCtx = mock(ReadContext.class);
+    ReadContext nowReadCtx = mock(ReadContext.class);
+    when(dbClient.singleUse(TimestampBound.ofReadTimestamp(T_PRE))).thenReturn(preReadCtx);
+    when(dbClient.singleUse(TimestampBound.strong())).thenReturn(nowReadCtx);
+
+    Struct preNode = nodeStruct("n_1", "Oregon", List.of("State"), null, null);
+    when(preReadCtx.read(eq("Node"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(nodeStructType(), List.of(preNode)));
+    // Missing at NOW -> preNode.equals(null) is false, so it is restored even with
+    // skipUnchanged=true
+    when(nowReadCtx.read(eq("Node"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(nodeStructType(), List.of()));
+
+    FakeSpannerClient spanner = new FakeSpannerClient(dbClient);
+    ReconcileNodesFn skipFn = new ReconcileNodesFn(spanner, T_PRE, /* skipUnchanged= */ true);
+    skipFn.setup();
+    CapturingMultiOutputReceiver skipOut = new CapturingMultiOutputReceiver();
+    skipFn.processElement(List.of("n_1"), skipOut);
+    assertEquals(1, skipOut.getOutputs(ReconcileNodesFn.RESTORE_NODES_TAG).size());
+
+    // Legacy mode (skipUnchanged=false) restores even when NOW matches T_pre
+    when(preReadCtx.read(eq("Node"), any(KeySet.class), any(), eq(SpannerClient.LOW_PRIORITY)))
+        .thenReturn(ResultSets.forRows(nodeStructType(), List.of(preNode)));
+    ReconcileNodesFn legacyFn = new ReconcileNodesFn(spanner, T_PRE, /* skipUnchanged= */ false);
+    legacyFn.setup();
+    CapturingMultiOutputReceiver legacyOut = new CapturingMultiOutputReceiver();
+    legacyFn.processElement(List.of("n_1"), legacyOut);
+    assertEquals(1, legacyOut.getOutputs(ReconcileNodesFn.RESTORE_NODES_TAG).size());
+  }
+
+  @Test
+  public void diffLinkedEdges_handlesAllThreeCases() {
+    LinkedEdgeRecord unchanged =
+        new LinkedEdgeRecord("containedInPlace", "country/USA", "State", "geoId/06", "dc/base/P");
+    LinkedEdgeRecord deletedAfterTPre =
+        new LinkedEdgeRecord("containedInPlace", "country/USA", "State", "geoId/48", "dc/base/P");
+    LinkedEdgeRecord addedAfterTPre =
+        new LinkedEdgeRecord("containedInPlace", "country/USA", "State", "geoId/99", "dc/base/P");
+
+    KvCoder<String, LinkedEdgeRecord> coder =
+        KvCoder.of(StringUtf8Coder.of(), SerializableCoder.of(LinkedEdgeRecord.class));
+
+    PCollection<KV<String, LinkedEdgeRecord>> preRows =
+        pipeline.apply(
+            "PreLinkedEdges",
+            Create.of(
+                    KV.of(SpannerRollbackPipeline.linkedEdgeKey(unchanged), unchanged),
+                    KV.of(
+                        SpannerRollbackPipeline.linkedEdgeKey(deletedAfterTPre), deletedAfterTPre))
+                .withCoder(coder));
+
+    PCollection<KV<String, LinkedEdgeRecord>> nowRows =
+        pipeline.apply(
+            "NowLinkedEdges",
+            Create.of(
+                    KV.of(SpannerRollbackPipeline.linkedEdgeKey(unchanged), unchanged),
+                    KV.of(SpannerRollbackPipeline.linkedEdgeKey(addedAfterTPre), addedAfterTPre))
+                .withCoder(coder));
+
+    PCollectionTuple diff = SpannerRollbackPipeline.diffLinkedEdges(preRows, nowRows);
+
+    PAssert.that(diff.get(SpannerRollbackPipeline.LINKED_EDGE_RESTORE_TAG))
+        .containsInAnyOrder(deletedAfterTPre.toMutation("LinkedEdge"));
+
+    PAssert.that(diff.get(SpannerRollbackPipeline.LINKED_EDGE_DELETE_TAG))
+        .satisfies(
+            muts -> {
+              List<Mutation> list = new ArrayList<>();
+              muts.forEach(list::add);
+              assertEquals(1, list.size());
+              Mutation m = list.get(0);
+              assertEquals(Mutation.Op.DELETE, m.getOperation());
+              assertEquals("LinkedEdge", m.getTable());
+              assertEquals(
+                  KeySet.singleKey(
+                      Key.of("containedInPlace", "country/USA", "State", "geoId/99", "dc/base/P")),
+                  m.getKeySet());
+              return null;
+            });
+
+    PipelineResult runResult = pipeline.run();
+    runResult.waitUntilFinish();
+
+    assertEquals(
+        1L,
+        counterValue(runResult, SpannerRollbackPipeline.class, "rollback_linked_edge_unchanged"));
+    assertEquals(
+        1L,
+        counterValue(runResult, SpannerRollbackPipeline.class, "rollback_linked_edge_restored"));
+    assertEquals(
+        1L, counterValue(runResult, SpannerRollbackPipeline.class, "rollback_linked_edge_deleted"));
+  }
+
+  @Test
+  public void diffKeyValueStore_handlesAllFourCases() {
+    KeyValueStoreRecord unchanged =
+        new KeyValueStoreRecord("ProvenanceSummary", "k_same", "dc/base/P", "{\"n\":1}");
+    KeyValueStoreRecord modifiedPre =
+        new KeyValueStoreRecord("ProvenanceSummary", "k_mod", "dc/base/P", "{\"n\":10}");
+    KeyValueStoreRecord modifiedNow =
+        new KeyValueStoreRecord("ProvenanceSummary", "k_mod", "dc/base/P", "{\"n\":999}");
+    KeyValueStoreRecord deletedPre =
+        new KeyValueStoreRecord("ProvenanceSummary", "k_del", "dc/base/P", "{\"n\":2}");
+    KeyValueStoreRecord addedNow =
+        new KeyValueStoreRecord("ProvenanceSummary", "k_add", "dc/base/P", "{\"n\":3}");
+
+    KvCoder<String, KeyValueStoreRecord> coder =
+        KvCoder.of(StringUtf8Coder.of(), SerializableCoder.of(KeyValueStoreRecord.class));
+
+    PCollection<KV<String, KeyValueStoreRecord>> preRows =
+        pipeline.apply(
+            "PreKv",
+            Create.of(
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(unchanged), unchanged),
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(modifiedPre), modifiedPre),
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(deletedPre), deletedPre))
+                .withCoder(coder));
+
+    PCollection<KV<String, KeyValueStoreRecord>> nowRows =
+        pipeline.apply(
+            "NowKv",
+            Create.of(
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(unchanged), unchanged),
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(modifiedNow), modifiedNow),
+                    KV.of(SpannerRollbackPipeline.kvStoreKey(addedNow), addedNow))
+                .withCoder(coder));
+
+    PCollectionTuple diff = SpannerRollbackPipeline.diffKeyValueStore(preRows, nowRows);
+
+    PAssert.that(diff.get(SpannerRollbackPipeline.KV_RESTORE_TAG))
+        .containsInAnyOrder(
+            modifiedPre.toMutation("KeyValueStore"), deletedPre.toMutation("KeyValueStore"));
+
+    PAssert.that(diff.get(SpannerRollbackPipeline.KV_DELETE_TAG))
+        .satisfies(
+            muts -> {
+              List<Mutation> list = new ArrayList<>();
+              muts.forEach(list::add);
+              assertEquals(1, list.size());
+              Mutation m = list.get(0);
+              assertEquals(Mutation.Op.DELETE, m.getOperation());
+              assertEquals("KeyValueStore", m.getTable());
+              assertEquals(
+                  KeySet.singleKey(Key.of("ProvenanceSummary", "k_add", "dc/base/P")),
+                  m.getKeySet());
+              return null;
+            });
+
+    PipelineResult runResult = pipeline.run();
+    runResult.waitUntilFinish();
+
+    assertEquals(
+        1L, counterValue(runResult, SpannerRollbackPipeline.class, "rollback_kv_unchanged"));
+    assertEquals(
+        2L, counterValue(runResult, SpannerRollbackPipeline.class, "rollback_kv_restored"));
+    assertEquals(1L, counterValue(runResult, SpannerRollbackPipeline.class, "rollback_kv_deleted"));
+  }
+
+  @Test
   public void buildPipeline_incrementalMode_skipsPartitionedDeleteAndBuildsDiffDag() {
+    Set<String> transformNames = runIncrementalDag(/* includeLinkedEdge= */ true);
+
+    // Must NOT contain any SpannerPartitionedDeleteFn steps
+    for (String name : transformNames) {
+      assertFalse(
+          "Incremental rollback must skip SpannerPartitionedDeleteFn, found: " + name,
+          name.contains("ExecuteDeleteProvs-"));
+    }
+
+    // Must contain incremental TimeSeries (with deferred hash finalize), Edge, LinkedEdge, KV, and
+    // Node reconciliation stages
+    for (String expected :
+        List.of(
+            "ReadPreTimeSeriesMeta",
+            "ReadNowTimeSeriesMeta",
+            "ClassifyRollbackTimeSeries",
+            "RestoreDeletedSeries",
+            "ReconcileModifiedSeries",
+            "WaitOnObsWritesForTsFinalize",
+            "WaitOnObsDeletesForTsFinalize",
+            "FinalizeIncrementalRollbackTimeSeriesHash",
+            "ReadPreEdges",
+            "ReadNowEdges",
+            "DiffRollbackEdges",
+            "DiffRollbackLinkedEdges",
+            "DiffRollbackKeyValueStore",
+            "ReadModifiedSubjectIdsAtHead",
+            "ReconcileNodeBatches")) {
+      assertTrue(
+          "Expected transform '" + expected + "' in incremental rollback DAG",
+          transformNames.stream().anyMatch(n -> n.contains(expected)));
+    }
+  }
+
+  @Test
+  public void buildPipeline_incrementalMode_withoutLinkedEdge_omitsLinkedEdgeTransforms() {
+    Set<String> transformNames = runIncrementalDag(/* includeLinkedEdge= */ false);
+
+    assertFalse(transformNames.stream().anyMatch(n -> n.contains("LinkedEdge")));
+    assertTrue(transformNames.stream().anyMatch(n -> n.contains("DiffRollbackKeyValueStore")));
+    assertTrue(
+        transformNames.stream()
+            .anyMatch(n -> n.contains("FinalizeIncrementalRollbackTimeSeriesHash")));
+  }
+
+  private static Set<String> runIncrementalDag(boolean includeLinkedEdge) {
     RollbackPipelineOptions options = PipelineOptionsFactory.as(RollbackPipelineOptions.class);
     options.setRollbackTimestamp("2026-01-01T00:00:00Z");
     options.setImportList("[{\"importName\": \"CensusACS5YearSurvey\"}]");
@@ -450,7 +813,7 @@ public class IncrementalRollbackTest {
                 .spannerDatabaseId("test-db")) {
           @Override
           public boolean tableExists(String tableName) {
-            return true;
+            return includeLinkedEdge;
           }
         };
 
@@ -475,31 +838,7 @@ public class IncrementalRollbackTest {
             }
           }
         });
-
-    // Must NOT contain any SpannerPartitionedDeleteFn steps
-    for (String name : transformNames) {
-      assertFalse(
-          "Incremental rollback must skip SpannerPartitionedDeleteFn, found: " + name,
-          name.contains("ExecuteDeleteProvs-"));
-    }
-
-    // Must contain incremental TimeSeries, Edge, and Node reconciliation stages
-    for (String expected :
-        List.of(
-            "ReadPreTimeSeriesMeta",
-            "ReadNowTimeSeriesMeta",
-            "ClassifyRollbackTimeSeries",
-            "RestoreDeletedSeries",
-            "ReconcileModifiedSeries",
-            "ReadPreEdges",
-            "ReadNowEdges",
-            "DiffRollbackEdges",
-            "ReadModifiedSubjectIdsAtHead",
-            "ReconcileNodeBatches")) {
-      assertTrue(
-          "Expected transform '" + expected + "' in incremental rollback DAG",
-          transformNames.stream().anyMatch(n -> n.contains(expected)));
-    }
+    return transformNames;
   }
 
   private static Type tsStructType() {

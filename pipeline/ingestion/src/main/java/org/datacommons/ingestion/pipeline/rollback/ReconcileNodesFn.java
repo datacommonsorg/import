@@ -114,6 +114,7 @@ public class ReconcileNodesFn extends DoFn<List<String>, Mutation> {
     }
 
     batch.stream()
+        .distinct()
         .filter(id -> !preIds.contains(id))
         .forEach(
             id -> {

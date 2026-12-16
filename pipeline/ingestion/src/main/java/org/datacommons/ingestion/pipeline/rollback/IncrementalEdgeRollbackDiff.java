@@ -44,7 +44,8 @@ import org.datacommons.ingestion.spanner.model.EdgeRecord;
  * emits mutations only for edges that changed:
  *
  * <ul>
- *   <li>Present in both {@code T_pre} and {@code NOW}: 0 mutations ({@code rollback_edge_unchanged}).
+ *   <li>Present in both {@code T_pre} and {@code NOW}: 0 mutations ({@code
+ *       rollback_edge_unchanged}).
  *   <li>Present at {@code T_pre} only: restore ({@code rollback_edge_restored}).
  *   <li>Present at {@code NOW} only: delete ({@code rollback_edge_deleted}).
  * </ul>
@@ -68,6 +69,10 @@ public final class IncrementalEdgeRollbackDiff {
       Timestamp tPre,
       List<String> targetProvenances,
       boolean useDataBoost) {
+    if (targetProvenances == null || targetProvenances.isEmpty()) {
+      throw new IllegalArgumentException(
+          "targetProvenances must be non-empty for incremental edge rollback.");
+    }
     String edgeColumns = String.join(", ", EdgeRecord.READ_COLUMNS);
     String sql =
         spannerClient.formatPartitionQuery(
@@ -117,10 +122,16 @@ public final class IncrementalEdgeRollbackDiff {
     return String.join("\u001f", subjectId, predicate, objectId, provenance);
   }
 
+  static <T> T firstOrNull(Iterable<T> items) {
+    for (T item : items) {
+      return item;
+    }
+    return null;
+  }
+
   private static final class StructToEdgeKvFn extends DoFn<Struct, KV<String, EdgeRecord>> {
     @ProcessElement
-    public void processElement(
-        @Element Struct row, OutputReceiver<KV<String, EdgeRecord>> out) {
+    public void processElement(@Element Struct row, OutputReceiver<KV<String, EdgeRecord>> out) {
       EdgeRecord rec = EdgeRecord.from(row);
       out.output(KV.of(edgeKey(rec), rec));
     }
@@ -142,16 +153,8 @@ public final class IncrementalEdgeRollbackDiff {
     @ProcessElement
     public void processElement(@Element KV<String, CoGbkResult> kv, MultiOutputReceiver out) {
       CoGbkResult res = kv.getValue();
-      EdgeRecord pre = null;
-      for (EdgeRecord e : res.getAll(PRE_EDGE_TAG)) {
-        pre = e;
-        break;
-      }
-      EdgeRecord now = null;
-      for (EdgeRecord e : res.getAll(NOW_EDGE_TAG)) {
-        now = e;
-        break;
-      }
+      EdgeRecord pre = firstOrNull(res.getAll(PRE_EDGE_TAG));
+      EdgeRecord now = firstOrNull(res.getAll(NOW_EDGE_TAG));
 
       if (pre != null && now != null) {
         unchangedCounter.inc();

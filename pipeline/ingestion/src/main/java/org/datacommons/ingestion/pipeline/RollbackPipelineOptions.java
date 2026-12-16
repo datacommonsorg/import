@@ -32,8 +32,7 @@ public interface RollbackPipelineOptions extends SpannerPipelineOptions {
 
   void setIncrementalRollback(boolean incrementalRollback);
 
-  @Description(
-      "When true, use Spanner Data Boost for partitioned rollback reads where supported.")
+  @Description("When true, use Spanner Data Boost for partitioned rollback reads where supported.")
   @Default.Boolean(true)
   boolean getUseDataBoost();
 
