@@ -41,7 +41,6 @@ import os
 import re
 
 import numpy as np
-
 from util.filesystem import Dir
 
 # Collision samples kept per file for the end-of-run summary.

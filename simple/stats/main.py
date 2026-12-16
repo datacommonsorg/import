@@ -17,7 +17,6 @@ import os
 
 from absl import app
 from absl import flags
-
 from stats import constants
 from stats.logger import initialize_logger
 from stats.multivm import Phase

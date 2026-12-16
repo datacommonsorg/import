@@ -19,7 +19,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from stats.runner import Runner
 from stats.writer.obs_id_collisions import find_cross_file_collisions
 from stats.writer.obs_id_collisions import merge_cross_file_collisions
@@ -412,3 +411,105 @@ def test_multivm_argument_validation(tmp_path: Path):
     Runner(str(tmp_path), str(tmp_path), shard_count=0)
   with pytest.raises(ValueError, match="phase"):
     Runner(str(tmp_path), str(tmp_path), phase="invalid")
+
+
+def test_sub_bucketed_reduce_matches_single_vm(tmp_path: Path, monkeypatch):
+  """Sub-bucketing when a single hash bucket exceeds _BUCKET_SIZE preserves parity."""
+  import stats.writer.obs_id_collisions as collisions_mod
+
+  # Force sub-bucketing even on a small array (including top bucket 0xff).
+  monkeypatch.setattr(collisions_mod, "_BUCKET_SIZE", 4)
+
+  def _id(bucket: int, low: int) -> np.uint64:
+    return np.uint64((bucket << 56) | low)
+
+  f0 = np.array([_id(0xff, i) for i in (1, 2, 10, 20, 30, 40)], dtype=np.uint64)
+  f1 = np.array([_id(0xff, i) for i in (2, 15, 20, 40, 50)], dtype=np.uint64)
+  f2 = np.array([_id(0xff, i) for i in (20, 50, 60)], dtype=np.uint64)
+
+  single_dir = tmp_path / "single"
+  single_dir.mkdir()
+  entries = [("a.csv", f0, 0, 0), ("b.csv", f1, 1, 1), ("c.csv", f2, 2, 2)]
+  single_files: list[tuple[str, str]] = []
+  for i, (name, arr, _, _) in enumerate(entries):
+    p = str(single_dir / f"ids_{i}.npy")
+    save_obs_ids(arr, p)
+    single_files.append((name, p))
+  expected = find_cross_file_collisions(single_files)
+
+  obs_ids_root = open_dir(str(tmp_path / "bucketed"), create=True)
+  for _, arr, fid, shard_idx in entries:
+    write_bucketed_obs_ids(arr,
+                           obs_ids_root,
+                           shard_index=shard_idx,
+                           file_id=fid)
+
+  actual = reduce_bucket_collisions(obs_ids_root, [0xff], {
+      0: "a.csv",
+      1: "b.csv",
+      2: "c.csv"
+  })
+  assert actual.file_counts == expected.file_counts
+  assert actual.file_counts == {"b.csv": 3, "c.csv": 2}
+
+
+def test_multivm_dry_run_writes_report_without_jsonld(tmp_path: Path,
+                                                      monkeypatch):
+  """Multi-VM DRY_RUN writes no JSON-LD shards but emits report & collisions."""
+  monkeypatch.setenv("INGESTION_MODE", "DRY_RUN")
+  input_dir = tmp_path / "input"
+  multi_out = tmp_path / "multi_out"
+  _write_dataset(input_dir, _multi_file_collision_dataset())
+
+  multi_runner = _run_multivm(
+      input_dir,
+      multi_out,
+      import_names=["imp1"],
+      shard_count=2,
+      run_id="dry_run_test",
+      max_workers=1,
+  )
+
+  assert list((multi_out / "jsonld").rglob("*.jsonld")) == []
+  assert dict(multi_runner.graph_writer.file_collision_counts) == {
+      "a.csv": 1,
+      "b.csv": 2,
+      "c.csv": 2,
+      "d.csv": 1,
+  }
+  report = _read_normalized_report(multi_out)
+  assert report["run"]["mode"] == "DRY_RUN"
+  assert report["run"]["status"] == "SUCCESS"
+
+
+def test_batch_env_and_phase_forwarded_from_run_entrypoint(monkeypatch):
+  """Container entrypoint forwards --phase and Cloud Batch env vars to Runner."""
+  from unittest import mock
+
+  import run as entrypoint
+
+  monkeypatch.setenv("INPUT_DIR", "gs://bucket/in")
+  monkeypatch.setenv("OUTPUT_DIR", "gs://bucket/out")
+  monkeypatch.setenv("BATCH_TASK_INDEX", "3")
+  monkeypatch.setenv("BATCH_TASK_COUNT", "16")
+  monkeypatch.setenv("WORKFLOW_EXECUTION_ID", "wf-exec-123")
+
+  captured = {}
+
+  class _FakeRunner:
+
+    def __init__(self, **kwargs):
+      captured.update(kwargs)
+
+    def run(self):
+      captured["ran"] = True
+
+  with mock.patch("stats.main.Runner", _FakeRunner):
+    with pytest.raises(SystemExit) as exc:
+      entrypoint.main(["--imports=imp1", "--phase=map"])
+
+  assert exc.value.code in (None, 0)
+  assert captured["ran"] is True
+  assert captured["shard_index"] == 3
+  assert captured["shard_count"] == 16
+  assert captured["phase"] == "map"
