@@ -56,6 +56,20 @@
             "helpText": "Local Spanner emulator host override (e.g. localhost:15000).",
             "paramType": "TEXT",
             "isOptional": true
+        },
+        {
+            "name": "incrementalRollback",
+            "label": "Incremental Rollback",
+            "helpText": "When true, diff TimeSeries/Observation/Edge/Node state at T_pre against HEAD and apply only changed rows instead of partitioned-deleting and rewriting the entire provenance.",
+            "paramType": "TEXT",
+            "isOptional": true
+        },
+        {
+            "name": "useDataBoost",
+            "label": "Use Spanner Data Boost",
+            "helpText": "When true, use Spanner Data Boost for partitioned rollback reads where supported.",
+            "paramType": "TEXT",
+            "isOptional": true
         }
     ]
 }
