@@ -311,9 +311,9 @@ class Runner:
         self.graph_writer.close_after_error()
       raise
 
-  def _merge_map_file_results(self, file: File,
-                              results: list[ImportProcResult]) -> None:
-    """Merges a map shard's task results for `file` into shard state."""
+  def _combine_worker_results(self,
+                              results: list[ImportProcResult]) -> ImportCounts:
+    """Merges worker metadata/collisions and sums counts across `results`."""
     for res in results:
       self.nodes.merge_metadata(res.provenances, res.sources)
       self.graph_writer.merge_worker(res.processed_imports,
@@ -322,6 +322,24 @@ class Runner:
     counts = results[0].counts
     for res in results[1:]:
       counts = counts.add(res.counts)
+    return counts
+
+  def _add_file_summary(self, file_path: str, folder: str, provenance_id: str,
+                        counts: ImportCounts) -> None:
+    """Adds a single file summary entry to the ingestion report."""
+    self.summary_generator.add_file_summary(
+        FileSummary(filePath=file_path,
+                    folder=folder,
+                    provenanceId=provenance_id,
+                    observations=counts.observations,
+                    dateRange=counts.date_range,
+                    nodes=NodeCounts(count=counts.nodes,
+                                     byType=dict(counts.nodes_by_type))))
+
+  def _merge_map_file_results(self, file: File,
+                              results: list[ImportProcResult]) -> None:
+    """Merges a map shard's task results for `file` into shard state."""
+    counts = self._combine_worker_results(results)
     if self.import_names:
       folder, provenance_id = self._report_folder_and_provenance(file)
       self._shard_task_summaries.append(
@@ -418,14 +436,8 @@ class Runner:
 
     for file_path in sorted(summaries_by_file):
       rec = summaries_by_file[file_path]
-      self.summary_generator.add_file_summary(
-          FileSummary(filePath=rec.file_path,
-                      folder=rec.folder,
-                      provenanceId=rec.provenance_id,
-                      observations=rec.counts.observations,
-                      dateRange=rec.counts.date_range,
-                      nodes=NodeCounts(count=rec.counts.nodes,
-                                       byType=dict(rec.counts.nodes_by_type))))
+      self._add_file_summary(rec.file_path, rec.folder, rec.provenance_id,
+                             rec.counts)
 
     cross_collisions = merge_cross_file_collisions(reduce_results)
     if cross_collisions.count:
@@ -589,15 +601,7 @@ class Runner:
   def _merge_file_results(self, file: File,
                           results: list[ImportProcResult]) -> None:
     """Merges the results of `file`'s tasks: the whole file, or its parts."""
-    for res in results:
-      self.nodes.merge_metadata(res.provenances, res.sources)
-      self.graph_writer.merge_worker(res.processed_imports,
-                                     res.file_collision_counts,
-                                     res.file_sample_collisions)
-    # One summary for the file: its parts' counts, added up.
-    counts = results[0].counts
-    for res in results[1:]:
-      counts = counts.add(res.counts)
+    counts = self._combine_worker_results(results)
     self._record_file_summary(file, counts)
 
   def _record_file_summary(self, file: File, counts: ImportCounts) -> None:
@@ -606,14 +610,7 @@ class Runner:
     if not self.import_names:
       return
     folder, provenance_id = self._report_folder_and_provenance(file)
-    self.summary_generator.add_file_summary(
-        FileSummary(filePath=file.path,
-                    folder=folder,
-                    provenanceId=provenance_id,
-                    observations=counts.observations,
-                    dateRange=counts.date_range,
-                    nodes=NodeCounts(count=counts.nodes,
-                                     byType=dict(counts.nodes_by_type))))
+    self._add_file_summary(file.path, folder, provenance_id, counts)
 
   def _write_runner_triples_and_validate(self) -> None:
     """Writes runner-level triples (Provenance, Source, StatVarGroup) and validates."""

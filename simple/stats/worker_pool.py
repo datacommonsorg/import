@@ -284,11 +284,12 @@ def run_multiprocess_imports(
     )
     # (input file path, ids path) of every task with observations, in file
     # and then part order (single-VM mode only).
+    defer_collisions = shard_count > 1 or obs_ids_root_path is not None
     obs_ids_files: list[tuple[str, str]] = []
 
     def merge(file: File, results: list[ImportProcResult]) -> None:
       merge_file(file, results)
-      if shard_count <= 1:
+      if not defer_collisions:
         obs_ids_files.extend((file.path, res.obs_ids_path)
                              for res in results
                              if res.obs_ids_path)
@@ -327,7 +328,7 @@ def run_multiprocess_imports(
           active_files,
           active_futures,
           merge=merge,
-          import_whole=import_whole if shard_count <= 1 else None,
+          import_whole=None if defer_collisions else import_whole,
       )
     except BaseException:
       # E.g. Ctrl-C: files not yet started are cancelled, and the run fails
@@ -338,6 +339,6 @@ def run_multiprocess_imports(
     executor.shutdown()
     if failures:
       return None, failures
-    if shard_count > 1:
+    if defer_collisions:
       return None, []
     return _check_cross_file_collisions(obs_ids_files), []

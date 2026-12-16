@@ -39,6 +39,7 @@ from dataclasses import field
 import io
 import os
 import re
+import tempfile
 
 import numpy as np
 from util.filesystem import Dir
@@ -54,10 +55,23 @@ _ID_SPACE = 1 << 64
 # Number of top-byte hash buckets for multi-VM map/reduce collision detection
 # (bucket id = obs_id >> 56, yielding 256 equal-sized buckets).
 NUM_HASH_BUCKETS = 256
-_HASH_BUCKET_SHIFT = np.uint64(56)
 _HASH_BUCKET_BOUNDS = np.array([b << 56 for b in range(1, NUM_HASH_BUCKETS)],
                                dtype=np.uint64)
 _BUCKET_FILE_RE = re.compile(r"^shard_(\d+)_file_(\d+)(?:_part_(\d+))?\.npy$")
+
+
+def _range_inner_bounds(range_lo: int, range_span: int,
+                        num_buckets: int) -> np.ndarray:
+  """Returns `num_buckets - 1` evenly spaced uint64 split points in `[range_lo, range_lo + range_span)`."""
+  return np.array(
+      [range_lo + b * range_span // num_buckets for b in range(1, num_buckets)],
+      dtype=np.uint64,
+  )
+
+
+def _slice_cuts(ids: np.ndarray, inner_bounds: np.ndarray) -> np.ndarray:
+  """Returns bucket boundary indices `[0, ..., len(ids)]` for sorted `ids`."""
+  return np.concatenate(([0], np.searchsorted(ids, inner_bounds), [len(ids)]))
 
 
 class ObsIds:
@@ -166,13 +180,11 @@ def find_cross_file_collisions(
     return CrossFileCollisions()
   arrays = [np.load(path, mmap_mode="r") for _, path in files]
   num_buckets = max(1, -(-sum(len(a) for a in arrays) // _BUCKET_SIZE))
-  inner_bounds = np.array(
-      [b * _ID_SPACE // num_buckets for b in range(1, num_buckets)],
-      dtype=np.uint64)
+  inner_bounds = _range_inner_bounds(0, _ID_SPACE, num_buckets)
 
   # cuts[i][b]:cuts[i][b + 1] is the slice of arrays[i] in bucket b.
   def _file_cuts(a: np.ndarray) -> np.ndarray:
-    return np.concatenate(([0], np.searchsorted(a, inner_bounds), [len(a)]))
+    return _slice_cuts(a, inner_bounds)
 
   def _check_bucket(b: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return _bucket_collisions([a[c[b]:c[b + 1]] for a, c in zip(arrays, cuts)])
@@ -315,6 +327,31 @@ def write_bucketed_obs_ids(
   return written
 
 
+def _accumulate_arrays_in_range(
+    arrays: list[np.ndarray],
+    file_paths: list[str],
+    range_lo: int,
+    range_span: int,
+) -> CrossFileCollisions:
+  """Computes collisions across `arrays` in `[range_lo, range_lo + range_span)`, sub-bucketing if needed."""
+  result = CrossFileCollisions()
+  total_ids = sum(len(a) for a in arrays)
+  if total_ids <= _BUCKET_SIZE:
+    ids, owners, prev_owners = _bucket_collisions(arrays)
+    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
+    return result
+
+  # Sub-bucket large hash buckets so memory stays bounded even at 100B scale.
+  num_sub = max(1, -(-total_ids // _BUCKET_SIZE))
+  inner_bounds = _range_inner_bounds(range_lo, range_span, num_sub)
+  cuts = [_slice_cuts(a, inner_bounds) for a in arrays]
+  for s in range(num_sub):
+    ids, owners, prev_owners = _bucket_collisions(
+        [a[c[s]:c[s + 1]] for a, c in zip(arrays, cuts)])
+    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
+  return result
+
+
 def _reduce_one_hash_bucket(
     obs_ids_root: Dir,
     bucket_id: int,
@@ -335,31 +372,30 @@ def _reduce_one_hash_bucket(
   # Preserve exact global import order: (file_id, part_index, shard_index).
   entries.sort(key=lambda e: (e[0], e[1], e[2]))
   file_paths = [file_paths_by_id[file_id] for file_id, _, _, _ in entries]
-  arrays = [_load_npy_bytes(f.read_all_bytes()) for _, _, _, f in entries]
-
-  result = CrossFileCollisions()
-  total_ids = sum(len(a) for a in arrays)
-  if total_ids <= _BUCKET_SIZE:
-    ids, owners, prev_owners = _bucket_collisions(arrays)
-    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
-    return result
-
-  # Sub-bucket large hash buckets so memory stays bounded even at 100B scale.
-  num_sub = max(1, -(-total_ids // _BUCKET_SIZE))
   bucket_lo = bucket_id << 56
   bucket_span = 1 << 56
-  inner_bounds = np.array(
-      [bucket_lo + s * bucket_span // num_sub for s in range(1, num_sub)],
-      dtype=np.uint64)
-  cuts = [
-      np.concatenate(([0], np.searchsorted(a, inner_bounds), [len(a)]))
-      for a in arrays
-  ]
-  for s in range(num_sub):
-    ids, owners, prev_owners = _bucket_collisions(
-        [a[c[s]:c[s + 1]] for a, c in zip(arrays, cuts)])
-    _accumulate_bucket_collisions(result, file_paths, ids, owners, prev_owners)
-  return result
+
+  # Spill large buckets to local temp files and mmap them so peak heap stays
+  # bounded to O(_BUCKET_SIZE) per thread even at 100B observation scale.
+  total_bytes = sum((f.size() or 0) for _, _, _, f in entries)
+  spill_threshold_bytes = _BUCKET_SIZE * np.dtype(np.uint64).itemsize
+  if total_bytes > spill_threshold_bytes:
+    with tempfile.TemporaryDirectory(
+        prefix=f"obs-reduce-{bucket_id:02x}-") as tmp_dir:
+      arrays: list[np.ndarray] = []
+      for idx, (_, _, _, f) in enumerate(entries):
+        tmp_path = os.path.join(tmp_dir, f"{idx:06d}.npy")
+        with open(tmp_path, "wb") as out:
+          out.write(f.read_all_bytes())
+        arrays.append(np.load(tmp_path, mmap_mode="r"))
+      try:
+        return _accumulate_arrays_in_range(arrays, file_paths, bucket_lo,
+                                           bucket_span)
+      finally:
+        del arrays
+
+  arrays = [_load_npy_bytes(f.read_all_bytes()) for _, _, _, f in entries]
+  return _accumulate_arrays_in_range(arrays, file_paths, bucket_lo, bucket_span)
 
 
 def reduce_bucket_collisions(
