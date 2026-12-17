@@ -15,11 +15,13 @@
 package org.datacommons.ingestion.spanner.model;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Mutation.Op;
 import com.google.cloud.spanner.Struct;
 import java.util.Set;
+import org.datacommons.ingestion.data.LinkedEdge;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -53,6 +55,36 @@ public class LinkedEdgeRecordTest {
     Mutation mutation = record.toMutation("LinkedEdge");
     assertEquals("LinkedEdge", mutation.getTable());
     assertEquals(Op.INSERT_OR_UPDATE, mutation.getOperation());
+    var map = mutation.asMap();
+    assertEquals("containedInPlace", map.get("predicate").getString());
+    assertEquals("country/USA", map.get("ancestor").getString());
+    assertEquals("County", map.get("child_type").getString());
+    assertEquals("geoId/06085", map.get("child").getString());
+    assertEquals("dc/base/generated/Place", map.get("provenance").getString());
+    assertEquals(LinkedEdgeRecord.WRITABLE_COLUMNS, map.keySet());
+  }
+
+  @Test
+  public void testFromLinkedEdgeAndToMutation() {
+    LinkedEdge linkedEdge =
+        LinkedEdge.builder()
+            .predicate("containedInPlace")
+            .ancestor("country/USA")
+            .childType("County")
+            .child("geoId/06085")
+            .provenance("dc/base/generated/Place")
+            .build();
+
+    LinkedEdgeRecord record = LinkedEdgeRecord.from(linkedEdge);
+    assertEquals("containedInPlace", record.predicate());
+    assertEquals("country/USA", record.ancestor());
+    assertEquals("County", record.childType());
+    assertEquals("geoId/06085", record.child());
+    assertEquals("dc/base/generated/Place", record.provenance());
+
+    Mutation mutation = record.toMutation("LinkedEdge");
+    assertNotNull(mutation);
+    assertEquals("LinkedEdge", mutation.getTable());
     var map = mutation.asMap();
     assertEquals("containedInPlace", map.get("predicate").getString());
     assertEquals("country/USA", map.get("ancestor").getString());
