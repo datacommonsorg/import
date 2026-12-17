@@ -78,8 +78,7 @@ def _append_object_id_triples(triples: list[Triple], dcid: str, predicate: str,
   """Appends object_id triple(s), splitting comma-separated entity references."""
   if "," in val_str:
     for part in val_str.split(","):
-      triples.append(
-          Triple(dcid, predicate, object_id=strip_namespace(part.strip())))
+      triples.append(Triple(dcid, predicate, object_id=strip_namespace(part)))
   else:
     triples.append(Triple(dcid, predicate, object_id=strip_namespace(val_str)))
 
@@ -156,8 +155,7 @@ class EntitiesImporter(Importer):
     """Converts a validated DataFrame chunk into entity triples."""
     prop_cols = [(col, self.reverse_mappings[col])
                  for col in chunk_df.columns
-                 if col in self.reverse_mappings and
-                 self.reverse_mappings[col] not in _REQUIRED_PROPERTIES]
+                 if self.reverse_mappings[col] not in _REQUIRED_PROPERTIES]
     predicates = [pred for _, pred in prop_cols]
     col_lists = [chunk_df[col].tolist() for col, _ in prop_cols]
     row_prop_iter = zip(*col_lists) if col_lists else itertools.repeat(())

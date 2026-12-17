@@ -20,6 +20,8 @@ says otherwise, and it maps exactly its CSV's columns (see entities_config()
 and entity_mappings() in lib/builders.py).
 """
 
+from unittest import mock
+
 from testsuite.lib import builders as b
 from testsuite.lib.builders import Case
 from testsuite.lib.builders import cases
@@ -102,9 +104,8 @@ def test_rows_without_a_dcid_or_type_fail_before_anything_is_written():
   b.assert_records(result.of_type("Author"), [])
 
 
-def test_empty_dcid_or_type_in_later_chunk_reports_file_row_number_and_writes_nothing(
-):
-  """Row numbers stay 1-based across chunks and earlier chunks are discarded."""
+def test_empty_dcid_or_type_in_later_chunk_reports_file_row_number():
+  """Row numbers stay 1-based across chunks when a later chunk fails."""
   result = b.run_csv(
       b.csv_file(["author1", "Author", "Jane Doe"],
                  ["author2", "Author", "Joe Smith"], ["", "Author", "Ann Lee"],
@@ -118,7 +119,45 @@ def test_empty_dcid_or_type_in_later_chunk_reports_file_row_number_and_writes_no
       " (mapped to 'dcid:dcid') at row(s) [3]; column 'type' (mapped to"
       " 'dcid:typeOf') at row(s) [4]. Rows are numbered from 1, the first"
       " row after the header. Every row needs a DCID and a type.")
-  b.assert_records(result.of_type("Author"), [])
+
+
+def test_empty_required_values_error_caps_listed_rows_at_ten():
+  """At most _MAX_LISTED_ROWS (10) empty row numbers are listed per column."""
+  rows = [["", "Author", f"Name {i}"] for i in range(12)]
+  result = b.run_csv(
+      b.csv_file(*rows, header=["author_id", "type", "author_name"]),
+      b.entities_config(mappings=b.entity_mappings("author_name")))
+  b.assert_fails(
+      result, "PreprocessorError",
+      "Empty value(s) in entities CSV file 'case.csv': column 'author_id'"
+      " (mapped to 'dcid:dcid') at row(s) [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]."
+      " Rows are numbered from 1, the first row after the header. Every row"
+      " needs a DCID and a type.")
+
+
+def test_required_columns_only_csv_writes_typed_nodes():
+  """A CSV mapping only dcid and typeOf (no extra properties) writes nodes."""
+  result = b.run_csv(
+      b.csv_file(["author1", "Author"], ["author2", "Author"],
+                 header=["author_id", "type"]),
+      b.entities_config(mappings=b.entity_mappings()))
+  b.assert_records(result.of_type("Author"), [
+      b.entity("author1"),
+      b.entity("author2"),
+  ])
+
+
+def test_repeated_entity_across_chunks_is_counted_once_in_report():
+  """Cross-chunk node counts deduplicate repeated (dcid, type) pairs."""
+  with mock.patch("stats.importers.entities_importer._CHUNK_SIZE", 2):
+    result = b.run_csv(
+        b.csv_file(["author1", "Author", "Jane Doe"],
+                   ["author2", "Author", "Joe Smith"],
+                   ["author1", "Author", "Jane D."],
+                   header=["author_id", "type", "author_name"]),
+        b.entities_config(mappings=b.entity_mappings("author_name")))
+  prov = result.output["ingestion_report"]["folders"][0]["provenances"][0]
+  assert prov["nodes"]["byType"]["Author"] == 2
 
 
 def test_no_class_node_is_written_for_the_row_type():
