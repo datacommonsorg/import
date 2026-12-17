@@ -21,6 +21,9 @@ import org.datacommons.ingestion.data.NodeSubGraph;
 import org.datacommons.ingestion.data.Observation;
 import org.datacommons.ingestion.data.ProvenanceUtils;
 import org.datacommons.ingestion.data.TimeSeries;
+import org.datacommons.ingestion.pipeline.incremental.IncrementalEdgeDiff;
+import org.datacommons.ingestion.pipeline.incremental.IncrementalNodeDiff;
+import org.datacommons.ingestion.pipeline.incremental.IncrementalTimeSeriesDiff;
 import org.datacommons.ingestion.spanner.SpannerClient;
 import org.datacommons.ingestion.util.GraphReader;
 import org.datacommons.ingestion.util.GraphTransformer;
@@ -62,7 +65,9 @@ public class GraphIngestionPipeline {
         .spannerInstanceId(options.getSpannerInstanceId())
         .spannerDatabaseId(options.getSpannerDatabaseId())
         .numShards(options.getNumShards())
-        .emulatorHost(emulatorHost);
+        .emulatorHost(emulatorHost)
+        .asyncSpannerWrite(options.getAsyncSpannerWrite())
+        .asyncSpannerMaxInFlight(options.getAsyncSpannerMaxInFlight());
   }
 
   public static SpannerClient createSpannerClient(IngestionPipelineOptions options) {
@@ -174,6 +179,13 @@ public class GraphIngestionPipeline {
       IngestionPipelineOptions options) {
     LOGGER.info("Import: {} Graph path: {}", importName, graphPath);
 
+    boolean incrementalWrite = options.getIncrementalWrite();
+    PipelineUtils.InputFormat format = PipelineUtils.resolveFormat(graphPath);
+    if (incrementalWrite && format == PipelineUtils.InputFormat.TFRECORD) {
+      throw new UnsupportedOperationException(
+          "Incremental write is not supported for TFRECORD imports");
+    }
+
     boolean isBaseDc = options.getIsBaseDc();
     String provenance = ProvenanceUtils.getProvenanceDcid(importName, isBaseDc);
 
@@ -189,33 +201,35 @@ public class GraphIngestionPipeline {
     Counter timeSeriesCounter =
         Metrics.counter(GraphIngestionPipeline.class, "timeseries_count:" + shortName);
 
+    boolean useDataBoost = options.getUseDataBoost();
+
     // 1. Prepare Deletes:
-    // Generate mutations to delete existing data for this import/provenance.
-    // Create a dummy signal if deletes are skipped, so downstream dependencies are satisfied
-    // immediately.
-    PCollection<Void> deleteObsWait;
-    PCollection<Void> deleteEdgesWait;
-    if (!options.getSkipDelete()) {
-      deleteObsWait =
-          spannerClient.deleteDataForImport(
-              pipeline, provenance, spannerClient.getTimeSeriesTableName(), "provenance");
-      deleteEdgesWait =
-          spannerClient.deleteDataForImport(
-              pipeline, provenance, spannerClient.getEdgeTableName(), "provenance");
-      // TODO(b/584694504): Once NodeEmbedding schema includes provenance, delete existing
-      // embeddings for this
-      // import here via spannerClient.deleteDataForImport(pipeline, provenance, embeddingTable,
-      // "provenance").
-    } else {
-      deleteObsWait =
-          pipeline.apply(
-              "CreateEmptyObsWait-" + importName, Create.empty(TypeDescriptor.of(Void.class)));
-      deleteEdgesWait =
-          pipeline.apply(
-              "CreateEmptyEdgesWait-" + importName, Create.empty(TypeDescriptor.of(Void.class)));
+    // In incremental mode, we diff against Spanner instead of deleting and rewriting the
+    // provenance.
+    PCollection<Void> deleteObsWait = null;
+    PCollection<Void> deleteEdgesWait = null;
+    if (!incrementalWrite) {
+      if (!options.getSkipDelete()) {
+        deleteObsWait =
+            spannerClient.deleteDataForImport(
+                pipeline, provenance, spannerClient.getTimeSeriesTableName(), "provenance");
+        deleteEdgesWait =
+            spannerClient.deleteDataForImport(
+                pipeline, provenance, spannerClient.getEdgeTableName(), "provenance");
+        // TODO(b/584694504): Once NodeEmbedding schema includes provenance, delete existing
+        // embeddings for this
+        // import here via spannerClient.deleteDataForImport(pipeline, provenance, embeddingTable,
+        // "provenance").
+      } else {
+        deleteObsWait =
+            pipeline.apply(
+                "CreateEmptyObsWait-" + importName, Create.empty(TypeDescriptor.of(Void.class)));
+        deleteEdgesWait =
+            pipeline.apply(
+                "CreateEmptyEdgesWait-" + importName, Create.empty(TypeDescriptor.of(Void.class)));
+      }
     }
 
-    PipelineUtils.InputFormat format = PipelineUtils.resolveFormat(graphPath);
     if (format == PipelineUtils.InputFormat.TFRECORD) {
       TfRecordProcessingResult result =
           processTfRecordImport(
@@ -272,27 +286,48 @@ public class GraphIngestionPipeline {
         GraphReader.extractNodeSubGraphsFromGraph(
             importName, transformedGraph, provenance, nodeInvalidTypeCounter);
 
-    // Extract node and edge mutations from nodeSubGraphs
-    PCollection<Mutation> nodeMutations =
-        GraphReader.nodesToMutations(importName, nodeSubGraphs, spannerClient, nodeCounter);
-    PCollection<Mutation> edgeMutations =
-        GraphReader.edgesToMutations(importName, nodeSubGraphs, spannerClient, edgeCounter);
-
     PCollection<TimeSeries> uniqueSeries =
         GraphReader.extractUniqueSeries(observationNodes, importName, isBaseDc, timeSeriesCounter);
     PCollection<Observation> obsDataPoints =
         GraphReader.extractObservations(observationNodes, importName, isBaseDc, obsCounter);
 
-    writeToSpanner(
-        pipeline,
-        spannerClient,
-        importName,
-        nodeMutations,
-        edgeMutations,
-        uniqueSeries,
-        obsDataPoints,
-        deleteObsWait,
-        deleteEdgesWait);
+    if (incrementalWrite) {
+      PCollection<Void> writtenNodes =
+          IncrementalNodeDiff.apply(
+              pipeline, spannerClient, importName, nodeSubGraphs, useDataBoost);
+      IncrementalEdgeDiff.apply(
+          pipeline,
+          spannerClient,
+          importName,
+          provenance,
+          nodeSubGraphs,
+          writtenNodes,
+          useDataBoost);
+      IncrementalTimeSeriesDiff.apply(
+          pipeline,
+          spannerClient,
+          importName,
+          provenance,
+          uniqueSeries,
+          obsDataPoints,
+          useDataBoost);
+    } else {
+      // Extract node and edge mutations from nodeSubGraphs
+      PCollection<Mutation> nodeMutations =
+          GraphReader.nodesToMutations(importName, nodeSubGraphs, spannerClient, nodeCounter);
+      PCollection<Mutation> edgeMutations =
+          GraphReader.edgesToMutations(importName, nodeSubGraphs, spannerClient, edgeCounter);
+      writeToSpanner(
+          pipeline,
+          spannerClient,
+          importName,
+          nodeMutations,
+          edgeMutations,
+          uniqueSeries,
+          obsDataPoints,
+          deleteObsWait,
+          deleteEdgesWait);
+    }
   }
 
   private static void writeToSpanner(

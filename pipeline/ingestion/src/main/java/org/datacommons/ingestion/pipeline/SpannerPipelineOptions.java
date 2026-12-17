@@ -59,4 +59,19 @@ public interface SpannerPipelineOptions extends PipelineOptions {
   String getEmulatorHost();
 
   void setEmulatorHost(String emulatorHost);
+
+  @Description(
+      "When true, write PK-sorted MutationGroups via bounded AsyncSpannerWrite instead of"
+          + " SpannerIO.write().")
+  @Default.Boolean(true)
+  boolean getAsyncSpannerWrite();
+
+  void setAsyncSpannerWrite(boolean asyncSpannerWrite);
+
+  @Description(
+      "Maximum concurrent in-flight Spanner commits per worker thread in AsyncSpannerWrite.")
+  @Default.Integer(2)
+  int getAsyncSpannerMaxInFlight();
+
+  void setAsyncSpannerMaxInFlight(int asyncSpannerMaxInFlight);
 }

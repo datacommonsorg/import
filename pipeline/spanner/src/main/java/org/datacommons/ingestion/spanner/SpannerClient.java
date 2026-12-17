@@ -15,6 +15,8 @@ import com.google.gson.Gson;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.MutationGroup;
+import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.options.ValueProvider;
@@ -38,18 +40,21 @@ public class SpannerClient implements Serializable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SpannerClient.class);
   private static final Gson GSON = new Gson();
 
-  // Decrease batch size for observations (bigger rows)
-  private static final int SPANNER_BATCH_SIZE_BYTES = 500 * 1024;
+  // 1 MiB / 2,000-row / 5,000-mutation batches maximize single-split Spanner commit throughput
+  // when combined with SpannerKeyRangePartition (which delivers contiguous PK-sorted rows per
+  // worker).
+  private static final int SPANNER_BATCH_SIZE_BYTES = 1024 * 1024;
   // Maximum size for a single string column value in Spanner (characters)
   public static final int MAX_SPANNER_STRING_COLUMN_SIZE = 2621440;
   // Maximum size for a single bytes column value in Spanner (10MB)
   public static final int MAX_SPANNER_COLUMN_SIZE = 10 * 1024 * 1024;
-  // Increase batch size for Nodes/Edges (smaller rows)
   private static final int SPANNER_MAX_NUM_ROWS = 2000;
-  // Higher value ensures this limit is not encountered before MaxNumRows
-  private static final int SPANNER_MAX_NUM_MUTATIONS = 10000;
-  // Use more rows for sorting/batching to limit batch to fewer splits
-  private static final int SPANNER_GROUPING_FACTOR = 3000;
+  private static final int SPANNER_MAX_NUM_MUTATIONS = 5000;
+  // Grouping factor 1 avoids SpannerIO.write()'s redundant GatherSortCreateBatches 1 GiB/thread
+  // buffer since SpannerKeyRangePartition already groups and sorts by exact Spanner PK per bucket.
+  static final int SPANNER_GROUPING_FACTOR = 1;
+  private static final int DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT =
+      AsyncSpannerWrite.DEFAULT_MAX_IN_FLIGHT;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).
@@ -73,6 +78,8 @@ public class SpannerClient implements Serializable {
   private final String observationTableName;
   private final int numShards;
   private final String emulatorHost;
+  private final boolean asyncSpannerWrite;
+  private final int asyncSpannerMaxInFlight;
 
   protected SpannerClient(Builder builder) {
     this.gcpProjectId = builder.gcpProjectId;
@@ -84,6 +91,8 @@ public class SpannerClient implements Serializable {
     this.observationTableName = builder.observationTableName;
     this.numShards = builder.numShards;
     this.emulatorHost = builder.emulatorHost;
+    this.asyncSpannerWrite = builder.asyncSpannerWrite;
+    this.asyncSpannerMaxInFlight = builder.asyncSpannerMaxInFlight;
   }
 
   /**
@@ -97,6 +106,14 @@ public class SpannerClient implements Serializable {
   public SpannerWriteResult writeMutations(
       Pipeline pipeline, String name, PCollection<Mutation> mutations) {
     return mutations.apply(name, getWriteTransform());
+  }
+
+  public PCollection<Void> writeMutationGroups(
+      Pipeline pipeline, String name, PCollection<MutationGroup> mutationGroups) {
+    if (asyncSpannerWrite) {
+      return mutationGroups.apply(name, getAsyncWriteTransform());
+    }
+    return mutationGroups.apply(name, getWriteTransform().grouped()).getOutput();
   }
 
   public PCollection<Void> deleteDataForImport(
@@ -136,16 +153,22 @@ public class SpannerClient implements Serializable {
   }
 
   public SpannerIO.Read getReadTransform() {
-    SpannerIO.Read read =
-        SpannerIO.read()
+    return getReadTransform(/* useDataBoost= */ false);
+  }
+
+  public SpannerIO.Read getReadTransform(boolean useDataBoost) {
+    SpannerConfig config =
+        SpannerConfig.create()
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(spannerDatabaseId)
-            .withLowPriority();
+            .withRpcPriority(RpcPriority.LOW);
     if (emulatorHost != null && !emulatorHost.trim().isEmpty()) {
-      read = read.withEmulatorHost(emulatorHost.trim());
+      config = config.withEmulatorHost(ValueProvider.StaticValueProvider.of(emulatorHost.trim()));
+    } else if (useDataBoost) {
+      config = config.withDataBoostEnabled(ValueProvider.StaticValueProvider.of(true));
     }
-    return read;
+    return SpannerIO.read().withSpannerConfig(config);
   }
 
   public Spanner createSpanner() {
@@ -187,18 +210,40 @@ public class SpannerClient implements Serializable {
     }
   }
 
+  public SpannerConfig getWriteSpannerConfig() {
+    SpannerConfig config =
+        SpannerConfig.create()
+            .withProjectId(gcpProjectId)
+            .withInstanceId(spannerInstanceId)
+            .withDatabaseId(ValueProvider.StaticValueProvider.of(spannerDatabaseId))
+            .withCommitDeadline(Duration.standardSeconds(SPANNER_COMMIT_DEADLINE_SECONDS))
+            .withRpcPriority(RpcPriority.LOW);
+    if (emulatorHost != null && !emulatorHost.trim().isEmpty()) {
+      config = config.withEmulatorHost(ValueProvider.StaticValueProvider.of(emulatorHost.trim()));
+    }
+    return config;
+  }
+
+  public AsyncSpannerWrite getAsyncWriteTransform() {
+    return AsyncSpannerWrite.builder()
+        .spannerConfig(getWriteSpannerConfig())
+        .maxBatchRows(SPANNER_MAX_NUM_ROWS)
+        .maxBatchMutations(SPANNER_MAX_NUM_MUTATIONS)
+        .maxBatchBytes(SPANNER_BATCH_SIZE_BYTES)
+        .maxInFlight(asyncSpannerMaxInFlight)
+        .build();
+  }
+
   public SpannerIO.Write getWriteTransform() {
     SpannerIO.Write write =
         SpannerIO.write()
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(ValueProvider.StaticValueProvider.of(spannerDatabaseId))
-            // Note: add parameter tuning here based on the size of mutations and latency
-            // requirements.
-            // .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
-            // .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
-            // .withGroupingFactor(SPANNER_GROUPING_FACTOR)
-            // .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
+            .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
+            .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
+            .withGroupingFactor(SPANNER_GROUPING_FACTOR)
+            .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
             .withCommitDeadline(Duration.standardSeconds(SPANNER_COMMIT_DEADLINE_SECONDS))
             .withLowPriority();
 
@@ -285,6 +330,14 @@ public class SpannerClient implements Serializable {
     return emulatorHost;
   }
 
+  public boolean isAsyncSpannerWrite() {
+    return asyncSpannerWrite;
+  }
+
+  public int getAsyncSpannerMaxInFlight() {
+    return asyncSpannerMaxInFlight;
+  }
+
   /**
    * Prepares a SQL query for SpannerIO partitioned reads by conditionally prepending the
    * emulator-specific hint ({@code @{spanner_emulator.disable_query_partitionability_check=true}})
@@ -334,6 +387,8 @@ public class SpannerClient implements Serializable {
     private String observationTableName = "Observation";
     private int numShards = 0;
     private String emulatorHost;
+    private boolean asyncSpannerWrite = true;
+    private int asyncSpannerMaxInFlight = DEFAULT_ASYNC_SPANNER_MAX_IN_FLIGHT;
 
     private Builder() {}
 
@@ -379,6 +434,16 @@ public class SpannerClient implements Serializable {
 
     public Builder emulatorHost(String emulatorHost) {
       this.emulatorHost = emulatorHost;
+      return this;
+    }
+
+    public Builder asyncSpannerWrite(boolean asyncSpannerWrite) {
+      this.asyncSpannerWrite = asyncSpannerWrite;
+      return this;
+    }
+
+    public Builder asyncSpannerMaxInFlight(int asyncSpannerMaxInFlight) {
+      this.asyncSpannerMaxInFlight = asyncSpannerMaxInFlight;
       return this;
     }
 
