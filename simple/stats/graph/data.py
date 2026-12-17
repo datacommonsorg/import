@@ -30,7 +30,6 @@ _PREDICATE_NAME = "name"
 _PREDICATE_URL = "url"
 _PREDICATE_SOURCE = "source"
 _PREDICATE_DOMAIN = "domain"
-_PREDICATE_INCLUDED_IN = "includedIn"
 
 _SOURCE = "Source"
 _PROVENANCE = "Provenance"
@@ -125,32 +124,6 @@ class ObservationProperties:
       else:
         props.properties[prop] = value
     return props
-
-
-@dataclass
-class RowEntity:
-  id: str
-  row_entity_type: str
-  provenance_id: str = ""
-  prop_object_values: dict[str, str] = field(default_factory=dict)
-  prop_object_ids: dict[str, str | list[str]] = field(default_factory=dict)
-
-  def triples(self) -> list[Triple]:
-    triples: list[Triple] = []
-    triples.append(
-        Triple(self.id, _PREDICATE_TYPE_OF, object_id=self.row_entity_type))
-    if self.provenance_id:
-      triples.append(
-          Triple(self.id, _PREDICATE_INCLUDED_IN, object_id=self.provenance_id))
-    for prop, object_value in self.prop_object_values.items():
-      triples.append(Triple(self.id, prop, object_value=object_value))
-    for prop, object_id in self.prop_object_ids.items():
-      if isinstance(object_id, list):
-        for id in object_id:
-          triples.append(Triple(self.id, prop, object_id=id))
-      else:
-        triples.append(Triple(self.id, prop, object_id=object_id))
-    return triples
 
 
 class PreprocessorError(ValueError):
