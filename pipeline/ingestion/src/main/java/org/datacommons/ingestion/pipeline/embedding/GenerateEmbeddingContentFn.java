@@ -174,6 +174,9 @@ public class GenerateEmbeddingContentFn extends DoFn<McfGraph, EmbeddingContent>
     if (nodeTypes == null || nodeTypes.isEmpty()) {
       return ImmutableSet.of();
     }
+    if (spec.nodeTypes().isEmpty()) {
+      return ImmutableSet.of(NodeRecord.COL_NAME);
+    }
     return nodeTypes.stream()
         .map(type -> spec.nodeTypes().get(type))
         .filter(Objects::nonNull)
