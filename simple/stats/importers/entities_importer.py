@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import logging
 
 import pandas as pd
 from stats.graph.data import FileValidationError
 from stats.graph.data import PreprocessorError
-from stats.graph.data import RowEntity
 from stats.graph.data import strip_namespace
 from stats.graph.data import Triple
 from stats.graph.nodes import Nodes
@@ -37,9 +37,11 @@ from util.filesystem import File
 # must map both; they are not written as properties.
 _DCID_PROPERTY = "dcid"
 _TYPE_OF_PROPERTY = "typeOf"
+_INCLUDED_IN_PROPERTY = "includedIn"
 _REQUIRED_PROPERTIES = (_DCID_PROPERTY, _TYPE_OF_PROPERTY)
 # Most rows listed per column in an empty-value error.
 _MAX_LISTED_ROWS = 10
+_CHUNK_SIZE = 10000
 
 
 def _missing_required_mappings_error(
@@ -60,17 +62,25 @@ def _missing_required_mappings_error(
       " 'dcid:dcid' and the column holding its type to 'dcid:typeOf'.")
 
 
-def _empty_rows(column: pd.Series) -> list[int]:
-  """The rows of `column` with no value, numbered from 1."""
-  empty = column.isna() | (column.astype(str).str.strip() == "")
-  return [index + 1 for index in column.index[empty]]
+def _empty_row_numbers(values: list[object], row_offset: int) -> list[int]:
+  """Returns up to `_MAX_LISTED_ROWS` 1-based row numbers with empty values."""
+  rows: list[int] = []
+  for i, val in enumerate(values):
+    if not isinstance(val, str) or not val.strip():
+      rows.append(row_offset + i + 1)
+      if len(rows) >= _MAX_LISTED_ROWS:
+        break
+  return rows
 
 
-def _parse_object_ids(v_str: str) -> str | list[str]:
-  """Splits comma-separated entity references and strips namespace prefixes."""
-  if "," in v_str:
-    return [strip_namespace(x.strip()) for x in v_str.split(",")]
-  return strip_namespace(v_str)
+def _append_object_id_triples(triples: list[Triple], dcid: str, predicate: str,
+                              val_str: str) -> None:
+  """Appends object_id triple(s), splitting comma-separated entity references."""
+  if "," in val_str:
+    for part in val_str.split(","):
+      triples.append(Triple(dcid, predicate, object_id=strip_namespace(part)))
+  else:
+    triples.append(Triple(dcid, predicate, object_id=strip_namespace(val_str)))
 
 
 class EntitiesImporter(Importer):
@@ -94,12 +104,8 @@ class EntitiesImporter(Importer):
     # Map from CSV column name to the predicate its values are written under.
     self.reverse_mappings = self.get_reverse_column_mappings()
 
-    self.df = pd.DataFrame()
-
   def do_import(self) -> None:
     self.provenance_id = self.nodes.provenance_id(self.input_file)
-    self._read_csv()
-    self._check_required_values()
     self._write_row_entity_triples()
 
   def validate_headers(self) -> list[FileValidationError]:
@@ -126,23 +132,16 @@ class EntitiesImporter(Importer):
     return self.input_file.open_part_stream(self.part.header_end,
                                             self.part.start, self.part.end)
 
-  def _read_csv(self) -> None:
-    with self._open_stream() as stream:
-      self.df = pd.read_csv(stream, skipinitialspace=True, dtype=str)
-    logging.info("Read %s rows.", self.df.index.size)
-
-  def _check_required_values(self) -> None:
-    """Raises ValueError if a row has no DCID or type, before any is written."""
-    column_by_property = {
-        prop: col for col, prop in self.reverse_mappings.items()
-    }
+  def _check_required_values(self, required_columns: list[tuple[str, str,
+                                                                list[object]]],
+                             row_offset: int) -> None:
+    """Raises PreprocessorError if any row in the chunk has no DCID or type."""
     problems = []
-    for prop in _REQUIRED_PROPERTIES:
-      column = column_by_property[prop]
-      rows = _empty_rows(self.df[column])
+    for prop, column, values in required_columns:
+      rows = _empty_row_numbers(values, row_offset)
       if rows:
         problems.append(f"column '{column}' (mapped to 'dcid:{prop}') at"
-                        f" row(s) {rows[:_MAX_LISTED_ROWS]}")
+                        f" row(s) {rows}")
     if not problems:
       return
     raise PreprocessorError(
@@ -151,43 +150,63 @@ class EntitiesImporter(Importer):
         " the header. Every row needs a DCID and a type.",
         file_path=self.input_file.path)
 
-  def _mapped_columns(self) -> pd.DataFrame:
-    """Returns the mapped columns, renamed to their predicates.
+  def _chunk_triples(self, chunk_df: pd.DataFrame, dcid_values: list[str],
+                     type_values: list[str]) -> list[Triple]:
+    """Converts a validated DataFrame chunk into entity triples."""
+    prop_cols = [(col, self.reverse_mappings[col])
+                 for col in chunk_df.columns
+                 if self.reverse_mappings[col] not in _REQUIRED_PROPERTIES]
+    predicates = [pred for _, pred in prop_cols]
+    col_lists = [chunk_df[col].tolist() for col, _ in prop_cols]
+    row_prop_iter = zip(*col_lists) if col_lists else itertools.repeat(())
 
-    Ignored columns, which are never mapped, are left out.
-    """
-    mapped = [col for col in self.df.columns if col in self.reverse_mappings]
-    return self.df[mapped].rename(columns=self.reverse_mappings)
-
-  def _extract_row_properties(
-      self,
-      row: pd.Series) -> tuple[dict[str, str], dict[str, str | list[str]]]:
-    """Splits a CSV row into literal property values and entity reference IDs."""
-    prop_object_values: dict[str, str] = {}
-    prop_object_ids: dict[str, str | list[str]] = {}
-    for k, v in row.items():
-      if pd.isna(v):
-        continue
-      v_str = str(v)
-      if has_namespace_prefix(v_str):
-        prop_object_ids[k] = _parse_object_ids(v_str)
-      else:
-        prop_object_values[k] = v
-    return prop_object_values, prop_object_ids
+    provenance_id = self.provenance_id
+    triples: list[Triple] = []
+    for raw_dcid, raw_type, row_vals in zip(dcid_values, type_values,
+                                            row_prop_iter):
+      dcid = strip_namespace(raw_dcid)
+      entity_type = strip_namespace(raw_type)
+      triples.append(Triple(dcid, _TYPE_OF_PROPERTY, object_id=entity_type))
+      if provenance_id:
+        triples.append(
+            Triple(dcid, _INCLUDED_IN_PROPERTY, object_id=provenance_id))
+      for predicate, val in zip(predicates, row_vals):
+        if not isinstance(val, str):
+          continue
+        if ":" in val and has_namespace_prefix(val):
+          _append_object_id_triples(triples, dcid, predicate, val)
+        else:
+          triples.append(Triple(dcid, predicate, object_value=val))
+    return triples
 
   def _write_row_entity_triples(self) -> None:
-    triples: list[Triple] = []
-    for _, row in self._mapped_columns().iterrows():
-      dcid = strip_namespace(str(row[_DCID_PROPERTY]))
-      entity_type = strip_namespace(str(row[_TYPE_OF_PROPERTY]))
-      prop_object_values, prop_object_ids = self._extract_row_properties(
-          row.drop(list(_REQUIRED_PROPERTIES)))
-      row_entity = RowEntity(dcid,
-                             entity_type,
-                             provenance_id=self.provenance_id,
-                             prop_object_values=prop_object_values,
-                             prop_object_ids=prop_object_ids)
-      triples.extend(row_entity.triples())
+    column_by_property = {
+        prop: col for col, prop in self.reverse_mappings.items()
+    }
+    dcid_col = column_by_property[_DCID_PROPERTY]
+    type_col = column_by_property[_TYPE_OF_PROPERTY]
+    usecols = list(self.reverse_mappings)
 
-    self.counts = self.counts.add(count_nodes_from_triples(triples))
-    self.graph_writer.write_triples(triples, self.input_file)
+    total_rows = 0
+    seen_nodes: set[tuple[str, str]] = set()
+    with self._open_stream() as stream:
+      reader = pd.read_csv(stream,
+                           skipinitialspace=True,
+                           dtype=str,
+                           usecols=usecols,
+                           chunksize=_CHUNK_SIZE)
+      for chunk_df in reader:
+        if chunk_df.empty:
+          continue
+        dcid_values = chunk_df[dcid_col].tolist()
+        type_values = chunk_df[type_col].tolist()
+        self._check_required_values([
+            (_DCID_PROPERTY, dcid_col, dcid_values),
+            (_TYPE_OF_PROPERTY, type_col, type_values),
+        ], total_rows)
+        triples = self._chunk_triples(chunk_df, dcid_values, type_values)
+        self.counts = self.counts.add(
+            count_nodes_from_triples(triples, seen_nodes))
+        self.graph_writer.write_triples(triples, self.input_file)
+        total_rows += len(chunk_df)
+    logging.info("Read %s rows.", total_rows)
