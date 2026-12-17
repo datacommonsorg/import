@@ -15,6 +15,7 @@ import com.google.gson.Gson;
 import java.io.Serializable;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
+import org.apache.beam.sdk.io.gcp.spanner.SpannerConfig;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerIO;
 import org.apache.beam.sdk.io.gcp.spanner.SpannerWriteResult;
 import org.apache.beam.sdk.options.ValueProvider;
@@ -38,18 +39,17 @@ public class SpannerClient implements Serializable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SpannerClient.class);
   private static final Gson GSON = new Gson();
 
-  // Decrease batch size for observations (bigger rows)
-  private static final int SPANNER_BATCH_SIZE_BYTES = 500 * 1024;
+  // Tighter batch size & row cap keep TimeSeries+Observation commits localized to fewer Spanner
+  // splits (avoiding multi-second cross-split 2PC), while a larger grouping factor sorts a wider
+  // key window per worker before batching.
+  private static final int SPANNER_BATCH_SIZE_BYTES = 256 * 1024;
   // Maximum size for a single string column value in Spanner (characters)
   public static final int MAX_SPANNER_STRING_COLUMN_SIZE = 2621440;
   // Maximum size for a single bytes column value in Spanner (10MB)
   public static final int MAX_SPANNER_COLUMN_SIZE = 10 * 1024 * 1024;
-  // Increase batch size for Nodes/Edges (smaller rows)
-  private static final int SPANNER_MAX_NUM_ROWS = 2000;
-  // Higher value ensures this limit is not encountered before MaxNumRows
-  private static final int SPANNER_MAX_NUM_MUTATIONS = 10000;
-  // Use more rows for sorting/batching to limit batch to fewer splits
-  private static final int SPANNER_GROUPING_FACTOR = 3000;
+  private static final int SPANNER_MAX_NUM_ROWS = 500;
+  private static final int SPANNER_MAX_NUM_MUTATIONS = 2500;
+  private static final int SPANNER_GROUPING_FACTOR = 1500;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).
@@ -136,16 +136,22 @@ public class SpannerClient implements Serializable {
   }
 
   public SpannerIO.Read getReadTransform() {
-    SpannerIO.Read read =
-        SpannerIO.read()
+    return getReadTransform(/* useDataBoost= */ false);
+  }
+
+  public SpannerIO.Read getReadTransform(boolean useDataBoost) {
+    SpannerConfig config =
+        SpannerConfig.create()
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(spannerDatabaseId)
-            .withLowPriority();
+            .withRpcPriority(RpcPriority.LOW);
     if (emulatorHost != null && !emulatorHost.trim().isEmpty()) {
-      read = read.withEmulatorHost(emulatorHost.trim());
+      config = config.withEmulatorHost(ValueProvider.StaticValueProvider.of(emulatorHost.trim()));
+    } else if (useDataBoost) {
+      config = config.withDataBoostEnabled(ValueProvider.StaticValueProvider.of(true));
     }
-    return read;
+    return SpannerIO.read().withSpannerConfig(config);
   }
 
   public Spanner createSpanner() {
@@ -193,12 +199,10 @@ public class SpannerClient implements Serializable {
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(ValueProvider.StaticValueProvider.of(spannerDatabaseId))
-            // Note: add parameter tuning here based on the size of mutations and latency
-            // requirements.
-            // .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
-            // .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
-            // .withGroupingFactor(SPANNER_GROUPING_FACTOR)
-            // .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
+            .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
+            .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
+            .withGroupingFactor(SPANNER_GROUPING_FACTOR)
+            .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
             .withCommitDeadline(Duration.standardSeconds(SPANNER_COMMIT_DEADLINE_SECONDS))
             .withLowPriority();
 
