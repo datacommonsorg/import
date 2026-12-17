@@ -193,6 +193,28 @@ def _make_progress_callback(
   return _on_task_done
 
 
+def assign_tasks_to_shard(
+    tasks_by_file: list[list[ImportTask]],
+    shard_index: int,
+    shard_count: int,
+) -> list[tuple[int, int, ImportTask]]:
+  """Deterministically assigns (file, part) tasks to `shard_index`.
+
+  Tasks are sorted largest-first with a deterministic (file_index, part_index)
+  tie-breaker, then assigned round-robin so every shard gets balanced work.
+  """
+  indexed_tasks = [(fi, ti, task)
+                   for fi, file_tasks in enumerate(tasks_by_file)
+                   for ti, task in enumerate(file_tasks)]
+  ordered = sorted(indexed_tasks, key=lambda x: (-x[2].size, x[0], x[1]))
+  if shard_count <= 1:
+    return ordered
+  return [
+      item for rank, item in enumerate(ordered)
+      if rank % shard_count == shard_index
+  ]
+
+
 def run_multiprocess_imports(
     files: list[File],
     parts_by_path: dict[str, list[FilePart]],
@@ -205,23 +227,45 @@ def run_multiprocess_imports(
     dry_run: bool,
     merge_file: Callable[[File, list[ImportProcResult]], None],
     discard_part_outputs: Callable[[File, list[ImportProcResult]], None],
+    shard_index: int = 0,
+    shard_count: int = 1,
+    obs_ids_root_path: str | None = None,
 ) -> tuple[CrossFileCollisions | None, list[FileFailure]]:
   """Imports `files` in worker processes, merges results, and checks collisions.
 
   A file in `parts_by_path` is imported in those parts, in parallel. Tasks are
-  submitted largest first. On part failure, `discard_part_outputs` cleans up
-  partial shards and the file is retried whole. Returns `(collisions, failures)`
-  so the caller can merge collisions or record/raise failures.
+  submitted largest first. On part failure in single-VM mode,
+  `discard_part_outputs` cleans up partial shards and the file is retried whole.
+  When `shard_count > 1` (multi-VM map phase), only tasks assigned to
+  `shard_index` are imported, obs IDs are written to `obs_ids_root_path`, and
+  cross-file collision detection is deferred to the reduce phase.
+
+  Returns `(collisions, failures)` so the caller can merge collisions or
+  record/raise failures.
   """
-  tasks_by_file = [
-      [ImportTask.of(file, part)
-       for part in parts_by_path.get(file.path, [])] or [ImportTask.of(file)]
-      for file in files
-  ]
-  num_tasks = sum(len(t) for t in tasks_by_file)
+  tasks_by_file = [[
+      ImportTask.of(file, part, file_id=fi)
+      for part in parts_by_path.get(file.path, [])
+  ] or [ImportTask.of(file, file_id=fi)]
+                   for fi, file in enumerate(files)]
+  assigned_tasks = assign_tasks_to_shard(tasks_by_file, shard_index,
+                                         shard_count)
+  num_tasks = len(assigned_tasks)
+  if num_tasks == 0:
+    logging.info("Shard %d/%d has 0 assigned tasks; nothing to import.",
+                 shard_index, shard_count)
+    return None, []
+
   num_workers = num_import_workers(max_workers, num_tasks)
-  logging.info("Importing %d files in %d tasks with %d worker processes",
-               len(files), num_tasks, num_workers)
+  if shard_count > 1:
+    logging.info(
+        "Shard %d/%d importing %d tasks (of %d total) with %d worker processes",
+        shard_index, shard_count, num_tasks, sum(len(t) for t in tasks_by_file),
+        num_workers)
+  else:
+    logging.info("Importing %d files in %d tasks with %d worker processes",
+                 len(files), num_tasks, num_workers)
+
   # Workers run on this machine, so they can save ids to a local directory.
   # A failed run doesn't wait for the files in progress, which may still save
   # ids while the directory is removed.
@@ -234,15 +278,21 @@ def run_multiprocess_imports(
         jsonld_dir_name=jsonld_dir_name,
         dry_run=dry_run,
         obs_ids_dir=obs_ids_dir,
+        shard_index=shard_index,
+        shard_count=shard_count,
+        obs_ids_root_path=obs_ids_root_path,
     )
     # (input file path, ids path) of every task with observations, in file
-    # and then part order.
+    # and then part order (single-VM mode only).
+    defer_collisions = shard_count > 1 or obs_ids_root_path is not None
     obs_ids_files: list[tuple[str, str]] = []
 
     def merge(file: File, results: list[ImportProcResult]) -> None:
       merge_file(file, results)
-      obs_ids_files.extend(
-          (file.path, res.obs_ids_path) for res in results if res.obs_ids_path)
+      if not defer_collisions:
+        obs_ids_files.extend((file.path, res.obs_ids_path)
+                             for res in results
+                             if res.obs_ids_path)
 
     executor = concurrent.futures.ProcessPoolExecutor(max_workers=num_workers)
 
@@ -255,23 +305,31 @@ def run_multiprocess_imports(
     on_task_done = _make_progress_callback(num_tasks)
 
     try:
-      # Submit largest tasks first so a huge file doesn't run alone at the end.
-      indexed_tasks = [(fi, ti, task)
-                       for fi, file_tasks in enumerate(tasks_by_file)
-                       for ti, task in enumerate(file_tasks)]
-      futures_by_file: list[list[concurrent.futures.Future | None]] = [
-          [None] * len(file_tasks) for file_tasks in tasks_by_file
-      ]
-      for fi, ti, task in sorted(indexed_tasks,
-                                 key=lambda x: x[2].size,
-                                 reverse=True):
+      futures_by_file_idx: dict[int,
+                                list[tuple[int,
+                                           concurrent.futures.Future]]] = {}
+      for fi, ti, task in assigned_tasks:
         fut = executor.submit(run_import_task, task, worker_args)
         fut.add_done_callback(on_task_done)
-        futures_by_file[fi][ti] = fut
-      failures = _finish_imports(files,
-                                 futures_by_file,
-                                 merge=merge,
-                                 import_whole=import_whole)
+        futures_by_file_idx.setdefault(fi, []).append((ti, fut))
+
+      active_files: list[File] = []
+      active_futures: list[list[concurrent.futures.Future]] = []
+      for fi in sorted(futures_by_file_idx):
+        active_files.append(files[fi])
+        # Preserve part order within each file.
+        ordered_futs = [
+            fut
+            for _, fut in sorted(futures_by_file_idx[fi], key=lambda p: p[0])
+        ]
+        active_futures.append(ordered_futs)
+
+      failures = _finish_imports(
+          active_files,
+          active_futures,
+          merge=merge,
+          import_whole=None if defer_collisions else import_whole,
+      )
     except BaseException:
       # E.g. Ctrl-C: files not yet started are cancelled, and the run fails
       # without waiting for the ones in progress. (Not a `with` block: its
@@ -281,4 +339,6 @@ def run_multiprocess_imports(
     executor.shutdown()
     if failures:
       return None, failures
+    if defer_collisions:
+      return None, []
     return _check_cross_file_collisions(obs_ids_files), []

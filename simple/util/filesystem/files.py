@@ -147,6 +147,19 @@ class File(_Entry):
     """Writes the file's text, making its dir on local disk."""
     self._root.write(self.path, content.encode("utf-8"))
 
+  def write_bytes(self, content: bytes) -> None:
+    """Writes raw bytes to the file, making its dir on local disk."""
+    self._root.write(self.path, content)
+
+  def read_all_bytes(self) -> bytes:
+    """Returns the file's raw bytes; raises FileNotFoundError if missing."""
+    try:
+      raw = self._root.open(self.path, None, GCS_STREAM_CHUNK_BYTES)
+    except FileNotFoundError as e:
+      raise FileNotFoundError(f"File not found: {self.full_path()}") from e
+    with raw:
+      return raw.read()
+
   def delete(self) -> None:
     """Deletes the file; a missing file is ignored."""
     self._root.delete(self.path)
