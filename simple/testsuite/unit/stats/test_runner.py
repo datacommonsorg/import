@@ -189,6 +189,7 @@ def test_the_handshake_and_report_are_written_as_json(monkeypatch):
   assert content_types == {
       f"{runlib.WORKFLOW_ID}.json": "application/json",
       "ingestion_report.json": "application/json",
+      "validation_output.json": "application/json",
   }
 
 

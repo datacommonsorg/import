@@ -1,0 +1,8 @@
+{
+  "description": "Observation rows with a missing date, a non-ISO date and a non-numeric value must fail node-level validation after every row is read: the ingestion report's validation block names each failed rule with its counts and the file, row and column of each bad cell, and the FAILURE handshake carries one DATA_VALIDATION_FAILED error per rule.",
+  "runner_kwargs": {
+    "import_names": [
+      "data_validation_failure"
+    ]
+  }
+}

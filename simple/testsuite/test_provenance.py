@@ -343,23 +343,22 @@ def test_former_default_provenance_must_be_defined_too():
 # Every file runs even if others fail. Once all are done, the run fails with
 # the error of the failed file, or one error that names every failed file.
 
-_BAD_VALUE = (
-    "PreprocessorError: Invalid non-numeric value(s) found in observation"
-    " values of file")
+_BAD_VARIABLE = ("PreprocessorError: Invalid or missing variable value(s) found"
+                 " in file")
 
 
 def test_every_failed_csv_is_reported_together():
   result = b.run(
       {
           "case_a.csv": b.csv_file(b.obs_row("country/A")),
-          "case_bad1.csv": b.csv_file(b.obs_row("country/B", value="abc")),
-          "case_bad2.csv": b.csv_file(b.obs_row("country/C", value="xyz")),
+          "case_bad1.csv": b.csv_file(b.obs_row("country/B", variable="")),
+          "case_bad2.csv": b.csv_file(b.obs_row("country/C", variable="")),
           "case_d.csv": b.csv_file(b.obs_row("country/D")),
       }, b.obs_config(b.OBS_MAPPINGS))
   assert result.error["type"] == "FileImportsFailedError"
   assert result.error["message"].startswith("2 files failed to import:\n"
-                                            f"  case_bad1.csv: {_BAD_VALUE}")
-  assert f"\n  case_bad2.csv: {_BAD_VALUE}" in result.error["message"]
+                                            f"  case_bad1.csv: {_BAD_VARIABLE}")
+  assert f"\n  case_bad2.csv: {_BAD_VARIABLE}" in result.error["message"]
 
 
 def _observed_places(result: b.Result) -> set[str]:
@@ -382,15 +381,14 @@ def test_files_after_a_failed_one_still_run():
   result = b.run(
       {
           "case_a.csv": b.csv_file(b.obs_row("country/A")),
-          "case_bad.csv": b.csv_file(b.obs_row("country/B", value="abc")),
+          "case_bad.csv": b.csv_file(b.obs_row("country/B", variable="")),
           "case_c.csv": b.csv_file(b.obs_row("country/C")),
       },
       b.obs_config(b.OBS_MAPPINGS),
       shared_files=_PROVENANCE_WITH_URL)
   assert result.error["type"] == "PreprocessorError"
   assert result.error["message"].startswith(
-      "Invalid non-numeric value(s) found in observation values of file"
-      " 'case_bad.csv'")
+      "Invalid or missing variable value(s) found in file 'case_bad.csv'")
   assert _observed_places(result) == {"dcid:country/A", "dcid:country/C"}
 
 
@@ -408,13 +406,13 @@ def test_failed_mcf_and_csv_files_are_reported_together():
       {
           "bad1.mcf": "typeOf: dcs:Thing\nNode: dcid:T1\n",
           "bad2.mcf": "typeOf: dcs:Thing\nNode: dcid:T2\n",
-          "case_bad.csv": b.csv_file(b.obs_row(value="abc")),
+          "case_bad.csv": b.csv_file(b.obs_row(variable="")),
       }, b.obs_config(b.OBS_MAPPINGS))
   assert result.error["type"] == "FileImportsFailedError"
   assert result.error["message"].startswith(
       "3 files failed to import:\n  bad1.mcf: AssertionError:")
   assert "\n  bad2.mcf: AssertionError:" in result.error["message"]
-  assert f"\n  case_bad.csv: {_BAD_VALUE}" in result.error["message"]
+  assert f"\n  case_bad.csv: {_BAD_VARIABLE}" in result.error["message"]
   # The handshake has one error per failed file.
   errors = result.output["handshake"]["errors"]
   assert [(e["file"], e["errorType"]) for e in errors] == [
@@ -423,7 +421,8 @@ def test_failed_mcf_and_csv_files_are_reported_together():
       ("case_bad.csv", "GENERIC_ERROR"),
   ]
   assert errors[0]["errorMessage"].startswith("Line 1: Prop-Values before")
-  assert errors[2]["errorMessage"].startswith("Invalid non-numeric value(s)")
+  assert errors[2]["errorMessage"].startswith(
+      "Invalid or missing variable value(s)")
 
 
 # --- Validation ---------------------------------------------------------------

@@ -1,0 +1,327 @@
+{
+  "error": {
+    "message": "Data validation failed: Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3); Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+    "type": "PreprocessorError"
+  },
+  "handshake": {
+    "errors": [
+      {
+        "errorMessage": "Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3)",
+        "errorType": "DATA_VALIDATION_FAILED",
+        "file": "data.csv",
+        "problemColumns": [
+          "year"
+        ]
+      },
+      {
+        "errorMessage": "Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+        "errorType": "DATA_VALIDATION_FAILED",
+        "file": "data.csv",
+        "problemColumns": [
+          "count"
+        ]
+      }
+    ],
+    "status": "FAILURE"
+  },
+  "ingestion_report": {
+    "errors": [
+      {
+        "errorMessage": "Rule dc.obs.observation_date FAILED: 2 of 5 checked, e.g. missing observationDate (data.csv, row 3)",
+        "errorType": "DATA_VALIDATION_FAILED",
+        "file": "data.csv",
+        "problemColumns": [
+          "year"
+        ]
+      },
+      {
+        "errorMessage": "Rule dc.obs.value FAILED: 1 of 5 checked, e.g. value 'lots' is not a number (data.csv, row 5)",
+        "errorType": "DATA_VALIDATION_FAILED",
+        "file": "data.csv",
+        "problemColumns": [
+          "count"
+        ]
+      }
+    ],
+    "folders": [
+      {
+        "folderName": "data_validation_failure",
+        "provenances": [
+          {
+            "dateRange": {
+              "max": "2022/13",
+              "min": "2020"
+            },
+            "errors": [],
+            "fileCount": 2,
+            "id": "KitchenProvenance",
+            "nodes": {
+              "byType": {},
+              "count": 0
+            },
+            "observations": 5,
+            "sourceId": "KitchenSource"
+          }
+        ],
+        "summary": {
+          "files": {
+            "byType": {
+              "csv": 1,
+              "mcf": 1
+            },
+            "count": 2
+          },
+          "nodes": {
+            "byType": {},
+            "count": 0
+          },
+          "observations": 5,
+          "provenanceCount": 1
+        }
+      }
+    ],
+    "run": {
+      "folderNames": [
+        "data_validation_failure"
+      ],
+      "mode": "INGEST",
+      "outputPath": "<output>/preprocessor_reports/testsuite-run",
+      "status": "FAILURE",
+      "workflowExecutionId": "testsuite-run"
+    },
+    "validation": {
+      "passed": false,
+      "rules": [
+        {
+          "checked": 7,
+          "description": "Every node has a type. Only warns: an MCF block may add properties to a node that another block or file types.",
+          "message": "",
+          "ruleId": "dc.node.type",
+          "samples": [],
+          "severity": "WARNING",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation measures one variable, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.variable_measured",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation is about one entity, given as a reference.",
+          "message": "",
+          "ruleId": "dc.obs.observation_about",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 5,
+          "description": "Every observation has one ISO-8601 date: YYYY, YYYY-MM or YYYY-MM-DD.",
+          "message": "",
+          "ruleId": "dc.obs.observation_date",
+          "samples": [
+            {
+              "column": "year",
+              "file": "data.csv",
+              "message": "missing observationDate",
+              "row": 3
+            },
+            {
+              "column": "year",
+              "file": "data.csv",
+              "message": "observationDate '2022/13' is not an ISO-8601 date",
+              "row": 4
+            }
+          ],
+          "severity": "ERROR",
+          "status": "FAILED",
+          "violations": 2
+        },
+        {
+          "checked": 5,
+          "description": "Every observation has one numeric value.",
+          "message": "",
+          "ruleId": "dc.obs.value",
+          "samples": [
+            {
+              "column": "count",
+              "file": "data.csv",
+              "message": "value 'lots' is not a number",
+              "row": 5
+            }
+          ],
+          "severity": "ERROR",
+          "status": "FAILED",
+          "violations": 1
+        },
+        {
+          "checked": 20,
+          "description": "Optional observation properties, when given, are single and well formed.",
+          "message": "",
+          "ruleId": "dc.obs.optional_properties",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one population type.",
+          "message": "",
+          "ruleId": "dc.sv.population_type",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one measured property.",
+          "message": "",
+          "ruleId": "dc.sv.measured_property",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Every statistical variable has one known stat type.",
+          "message": "",
+          "ruleId": "dc.sv.stat_type",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 0,
+          "description": "Advisory: statistical variables list their constraintProperties. Unconstrained variables (e.g. Count_Person) have none, so this only warns.",
+          "message": "",
+          "ruleId": "dc.sv.constraint_properties",
+          "samples": [],
+          "severity": "WARNING",
+          "status": "PASSED",
+          "violations": 0
+        },
+        {
+          "checked": 2,
+          "description": "A provenance's source is a single reference, and its URL a single http(s) URL. (That the source is given and defined is checked with the import's metadata.)",
+          "message": "",
+          "ruleId": "dc.provenance.source",
+          "samples": [],
+          "severity": "ERROR",
+          "status": "PASSED",
+          "violations": 0
+        }
+      ]
+    }
+  },
+  "records": {
+    "folders": {
+      "KitchenProvenance": {
+        "nodes": {},
+        "observations": {
+          "dcid:obs_0386001fa96477799afabc826598779de9f3d09d30c82ae4b96638f1e3a06803": {
+            "@id": "dcid:obs_0386001fa96477799afabc826598779de9f3d09d30c82ae4b96638f1e3a06803",
+            "@type": "dcid:StatVarObservation",
+            "dcid:observationAbout": {
+              "@id": "dcid:country/CAN"
+            },
+            "dcid:observationDate": "2021",
+            "dcid:provenance": {
+              "@id": "dcid:KitchenProvenance"
+            },
+            "dcid:value": "lots",
+            "dcid:variableMeasured": {
+              "@id": "dcid:Count_Person",
+              "dcid:observationProperties": [
+                "dcid:observationAbout"
+              ]
+            }
+          },
+          "dcid:obs_41991db529c0d64682ac5cc488694d1ca1eb9147d2558623c1c1ba3f4bb7b5a5": {
+            "@id": "dcid:obs_41991db529c0d64682ac5cc488694d1ca1eb9147d2558623c1c1ba3f4bb7b5a5",
+            "@type": "dcid:StatVarObservation",
+            "dcid:observationAbout": {
+              "@id": "dcid:country/USA"
+            },
+            "dcid:observationDate": "2020",
+            "dcid:provenance": {
+              "@id": "dcid:KitchenProvenance"
+            },
+            "dcid:value": "331000000",
+            "dcid:variableMeasured": {
+              "@id": "dcid:Count_Person",
+              "dcid:observationProperties": [
+                "dcid:observationAbout"
+              ]
+            }
+          },
+          "dcid:obs_6a76a3f8a01928b38c70ba96be100342e8aefd35e800385ad9713c725817e581": {
+            "@id": "dcid:obs_6a76a3f8a01928b38c70ba96be100342e8aefd35e800385ad9713c725817e581",
+            "@type": "dcid:StatVarObservation",
+            "dcid:observationAbout": {
+              "@id": "dcid:country/USA"
+            },
+            "dcid:observationDate": "2022/13",
+            "dcid:provenance": {
+              "@id": "dcid:KitchenProvenance"
+            },
+            "dcid:value": "333000000",
+            "dcid:variableMeasured": {
+              "@id": "dcid:Count_Person",
+              "dcid:observationProperties": [
+                "dcid:observationAbout"
+              ]
+            }
+          },
+          "dcid:obs_a30397b40f10d35c25774d5f7490b067357311a4b60609a89bd0cabc058728ea": {
+            "@id": "dcid:obs_a30397b40f10d35c25774d5f7490b067357311a4b60609a89bd0cabc058728ea",
+            "@type": "dcid:StatVarObservation",
+            "dcid:observationAbout": {
+              "@id": "dcid:country/USA"
+            },
+            "dcid:observationDate": null,
+            "dcid:provenance": {
+              "@id": "dcid:KitchenProvenance"
+            },
+            "dcid:value": "332000000",
+            "dcid:variableMeasured": {
+              "@id": "dcid:Count_Person",
+              "dcid:observationProperties": [
+                "dcid:observationAbout"
+              ]
+            }
+          },
+          "dcid:obs_e2b401d00081ec768b6b73698aef42d17f190c155bbd6e70a806a7ac1f207e3d": {
+            "@id": "dcid:obs_e2b401d00081ec768b6b73698aef42d17f190c155bbd6e70a806a7ac1f207e3d",
+            "@type": "dcid:StatVarObservation",
+            "dcid:observationAbout": {
+              "@id": "dcid:country/CAN"
+            },
+            "dcid:observationDate": "2022",
+            "dcid:provenance": {
+              "@id": "dcid:KitchenProvenance"
+            },
+            "dcid:value": "38900000",
+            "dcid:variableMeasured": {
+              "@id": "dcid:Count_Person",
+              "dcid:observationProperties": [
+                "dcid:observationAbout"
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

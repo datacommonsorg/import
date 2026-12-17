@@ -19,11 +19,14 @@ import logging
 import os
 from typing import Optional
 
+from import_validation.nodes import BatchResult
+from import_validation.nodes import RuleResult
 from stats import worker_pool
 from stats.config.config import Config
 from stats.config.discovery import InputDiscovery
 from stats.graph.data import FileValidationError
 from stats.graph.data import ImportCounts
+from stats.graph.data import PreprocessorError
 from stats.graph.nodes import Nodes
 from stats.import_worker import ImportProcResult
 from stats.importers import file_split
@@ -35,6 +38,7 @@ from stats.report.model.summary import RunMode
 from stats.report.model.summary import RunStatus
 from stats.report.model.summary import ValidationErrorType
 from stats.report.summary_generator import SummaryGenerator
+from stats.validation import node_validation
 from stats.validation.validation import MetadataValidator
 from stats.writer.jsonld_stream_writer import JsonLdStreamWriter
 from stats.writer.workflow_handoff import failure_error
@@ -61,6 +65,7 @@ class Runner:
       import_names: Optional[list[str]] = None,
       max_workers: Optional[int] = None,
       split_file_bytes: Optional[int] = None,
+      validate_only: bool = False,
   ) -> None:
     """Sets up the output dir; run() reads the config and the input dir.
 
@@ -72,6 +77,8 @@ class Runner:
       split_file_bytes: Files larger than this are imported in parts, in
         parallel (see `file_split.num_parts`). Defaults to
         `file_split.SPLIT_FILE_BYTES`.
+      validate_only: Run as a dry run: read and validate every file and write
+        the reports, but no JSON-LD. Same as INGESTION_MODE=DRY_RUN.
     """
     if max_workers is not None and max_workers < 1:
       raise ValueError(f"max_workers must be at least 1, got {max_workers}")
@@ -109,7 +116,12 @@ class Runner:
 
     # A dry run writes the report and handshake but no JSON-LD: the workflow
     # stops after preprocessing, so nothing reads it.
-    self.dry_run = os.getenv("INGESTION_MODE") == RunMode.DRY_RUN
+    self.dry_run = (validate_only or
+                    os.getenv("INGESTION_MODE") == RunMode.DRY_RUN)
+    # Node-level validation (PROTOTYPE): the rules are compiled once and sent
+    # to the workers, whose results are merged here.
+    self._validation_engine = node_validation.load_engine()
+    self._validation = BatchResult()
     self.summary_generator = SummaryGenerator(
         workflow_execution_id=os.getenv("WORKFLOW_EXECUTION_ID"),
         mode=RunMode.DRY_RUN if self.dry_run else RunMode.INGEST)
@@ -275,6 +287,7 @@ class Runner:
         config_model=self.config.model,
         jsonld_dir_name=self.graph_writer.jsonld_dir.name(),
         dry_run=self.dry_run,
+        validation_engine=self._validation_engine,
         merge_file=self._merge_file_results,
         discard_part_outputs=self._discard_part_outputs,
     )
@@ -309,11 +322,15 @@ class Runner:
   def _merge_file_results(self, file: File,
                           results: list[ImportProcResult]) -> None:
     """Merges the results of `file`'s tasks: the whole file, or its parts."""
+    rows_before = 0  # Validation rows of a part count from its start.
     for res in results:
       self.nodes.merge_metadata(res.provenances, res.sources)
       self.graph_writer.merge_worker(res.processed_imports,
                                      res.file_collision_counts,
                                      res.file_sample_collisions)
+      self._validation = self._validation.merge(
+          res.validation.shift_rows(file.path, rows_before))
+      rows_before += res.rows_read
     # One summary for the file: its parts' counts, added up.
     counts = results[0].counts
     for res in results[1:]:
@@ -343,6 +360,7 @@ class Runner:
 
     # Run data imports (CSV and MCF)
     self._run_all_data_imports()
+    self._finalize_validation()
 
     # Generate triples from nodes grouped by provenance directory and write directly
     for prov_dir, triples in self.nodes.triples_by_provenance_dir().items():
@@ -355,6 +373,43 @@ class Runner:
 
     # Perform strict metadata validation before committing and closing
     MetadataValidator(self.config, self.nodes).validate()
+
+  def _finalize_validation(self) -> None:
+    """Reports node-level validation; fails the run if an ERROR rule failed.
+
+    Every file has been read and validated by now, so the report lists all
+    the violations (collect, then fail).
+    """
+    report = self._validation_engine.finalize(self._validation)
+    self.summary_generator.set_validation(report)
+    if report.passed:
+      return
+    self._failure_errors = [_validation_error(r) for r in report.blocking]
+    raise PreprocessorError(
+        "Data validation failed: " +
+        "; ".join(e.error_message for e in self._failure_errors),
+        error_type=ValidationErrorType.DATA_VALIDATION_FAILED)
+
+
+def _validation_error(result: RuleResult) -> FileValidationError:
+  """The handshake error for a blocking validation rule."""
+  message = (f"Rule {result.rule_id} {result.status.value}: "
+             f"{result.violations} of {result.checked} checked")
+  if result.message:
+    message += f". {result.message}"
+  file = ""
+  columns = []
+  if result.samples:
+    first = result.samples[0].location
+    file = first.file
+    columns = [first.column] if first.column else []
+    where = f"{file}, row {first.row}" if first.row else file
+    message += f", e.g. {result.samples[0].message} ({where})"
+  return FileValidationError(
+      file=file,
+      error_type=ValidationErrorType.DATA_VALIDATION_FAILED,
+      problem_columns=columns,
+      error_message=message)
 
 
 def _utc_now() -> str:

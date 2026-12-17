@@ -25,6 +25,8 @@ The report has three levels:
                provenances, observation and node counts.
   provenances  Per folder, one entry per provenance: ID, source ID, file
                count, observation count, date range and node counts.
+  validation   The node-level validation result: per rule, its status,
+               counts and samples (PROTOTYPE).
 """
 
 from enum import Enum
@@ -100,6 +102,8 @@ class ValidationErrorType(StrEnum):
   UNMAPPED_COLUMNS = "UNMAPPED_COLUMNS"
   MISSING_REQUIRED_COLUMNS = "MISSING_REQUIRED_COLUMNS"
   INVALID_CONFIGURATION = "INVALID_CONFIGURATION"
+  # An ERROR rule of node-level validation did not pass (PROTOTYPE).
+  DATA_VALIDATION_FAILED = "DATA_VALIDATION_FAILED"
   MISSING_SOURCE = "MISSING_SOURCE"
   MISSING_PROVENANCE = "MISSING_PROVENANCE"
   GENERIC_ERROR = "GENERIC_ERROR"
@@ -162,6 +166,40 @@ class FolderSummary(BaseModel):
       description="Typed nodes written, over all provenances")
 
 
+class ValidationSample(BaseModel):
+  """One example violation of a rule, and where it is."""
+
+  file: str = Field(description="Input file")
+  row: int | None = Field(
+      default=None,
+      description="Spreadsheet row (the header is row 1), if known")
+  column: str | None = Field(default=None, description="Input column, if known")
+  message: str = Field(description="What is wrong")
+
+
+class ValidationRuleResult(BaseModel):
+  """One entry in `validation.rules[]`."""
+
+  ruleId: str = Field(description="Rule ID, e.g. dc.obs.observation_date")
+  description: str = Field(default="", description="What the rule requires")
+  severity: str = Field(
+      description="ERROR (blocks the run) or WARNING (reported only)")
+  status: str = Field(description="PASSED, FAILED or NOT_VERIFIED")
+  checked: int = Field(default=0, description="(node, property) pairs checked")
+  violations: int = Field(default=0, description="How many failed the rule")
+  message: str = Field(default="", description="Explanation, if any")
+  samples: list[ValidationSample] = Field(
+      default_factory=list, description="The first violations, by location")
+
+
+class Validation(BaseModel):
+  """The `validation` block: node-level validation of the run's data."""
+
+  passed: bool = Field(description="False if any ERROR rule did not pass")
+  rules: list[ValidationRuleResult] = Field(default_factory=list,
+                                            description="One entry per rule")
+
+
 class Folder(BaseModel):
   """One entry in `folders[]`: summary of one imported folder."""
 
@@ -183,6 +221,10 @@ class IngestionReport(BaseModel):
       default_factory=list,
       description=("Errors that failed the run and belong to no input file, "
                    "e.g. config or metadata errors"))
+  validation: Validation | None = Field(
+      default=None,
+      description=("Node-level validation of the data, or null if the run "
+                   "failed before it finished"))
 
 
 class FileSummary(BaseModel):

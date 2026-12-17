@@ -69,7 +69,8 @@
       "outputPath": "<output>/preprocessor_reports/testsuite-run",
       "status": "FAILURE",
       "workflowExecutionId": "testsuite-run"
-    }
+    },
+    "validation": null
   },
   "records": {
     "folders": {}

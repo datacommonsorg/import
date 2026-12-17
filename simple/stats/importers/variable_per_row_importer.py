@@ -206,15 +206,26 @@ class VariablePerRowImporter(Importer):
                            usecols=mapped)
 
       for chunk_df in reader:
+        self.rows_read += len(chunk_df)
         if chunk_df.empty:
           continue
-        observations_df = (self._apply_column_mappings(chunk_df).pipe(
-            _apply_property_defaults,
-            obs_props).pipe(self._serialize_custom_dimensions,
-                            obs_props.properties).pipe(
-                                filter_invalid_observation_values).pipe(
-                                    self._ensure_entity_column).pipe(
-                                        _strip_namespaces, provenance))
+        # Rows whose value is empty or an NA token are missing values, not
+        # observations, so they are dropped before validation. Strip namespaces
+        # and whitespace once before validation so the columnar validator sees
+        # the cleaned columns directly without re-stripping them.
+        mapped_df = (self._apply_column_mappings(
+            chunk_df).pipe(filter_invalid_observation_values).pipe(
+                _apply_property_defaults,
+                obs_props).pipe(_strip_namespaces, provenance))
+        if self.validation:
+          self.validation.observe_observations(mapped_df,
+                                               self.input_file.path,
+                                               self.column_mappings,
+                                               self.custom_dimensions,
+                                               pre_stripped=True)
+        observations_df = (mapped_df.pipe(self._serialize_custom_dimensions,
+                                          obs_props.properties).pipe(
+                                              self._ensure_entity_column))
         observations_df = observations_df[constants.OBSERVATION_COLUMNS]
         self.counts = self.counts.add(self.count_observations(observations_df))
         self.graph_writer.write_observations(

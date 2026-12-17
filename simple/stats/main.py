@@ -49,6 +49,10 @@ flags.DEFINE_integer(
     "to 256 MiB; see file_split.num_parts.",
     lower_bound=1,
 )
+flags.DEFINE_bool(
+    "validate_only", False,
+    "Dry run: read and validate every input file and write the ingestion and"
+    " validation reports, but no JSON-LD. Same as INGESTION_MODE=DRY_RUN.")
 
 
 def main(_):
@@ -61,6 +65,7 @@ def main(_):
       import_names=FLAGS.imports,
       max_workers=FLAGS.max_workers,
       split_file_bytes=FLAGS.split_file_bytes,
+      validate_only=FLAGS.validate_only,
   ).run()
   logging.info("Runner finished successfully.")
 

@@ -23,6 +23,8 @@ CONFIG_JSON_FILE_NAME = "config.json"
 ALL_IMPORTS = "ALL_IMPORTS"
 # Per-run ingestion summary report, written by stats.report.summary_generator.
 INGESTION_REPORT_FILE_NAME = "ingestion_report.json"
+# Node-level validation report, written next to the ingestion report.
+VALIDATION_OUTPUT_FILE_NAME = "validation_output.json"
 # Where ingestion reports are written, relative to the output dir.
 INGESTION_REPORTS_DIR_NAME = "preprocessor_reports"
 

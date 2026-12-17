@@ -17,6 +17,8 @@ from dataclasses import dataclass
 import os
 import tempfile
 
+from import_validation.nodes import BatchResult
+from import_validation.nodes import NodeEngine
 from stats.config.config import Config
 from stats.config.config import ImportConfig
 from stats.graph.data import ImportCounts
@@ -25,6 +27,7 @@ from stats.graph.data import Source
 from stats.graph.nodes import Nodes
 from stats.importers.factory import create_importer_for_file
 from stats.importers.file_split import FilePart
+from stats.validation.node_validation import NodeValidation
 from stats.writer.jsonld_stream_writer import JsonLdStreamWriter
 from stats.writer.obs_id_collisions import save_obs_ids
 from stats.writer.shard_naming import part_shard_tag
@@ -43,7 +46,10 @@ class ImportProcResult:
   collision fields mirror the worker's `JsonLdStreamWriter` stats, which cover
   collisions within the task only. `counts` are the importer's counts of the
   nodes it wrote, for the ingestion report. `obs_ids_path` is where the
-  task's observation ids were saved, or None if it had none.
+  task's observation ids were saved, or None if it had none. `validation` is
+  the node-level validation of the task's data, for the coordinator to merge;
+  for a part, its rows are numbered from the start of the part, and
+  `rows_read` is the number of CSV rows the part had.
   """
   file_collision_counts: dict[str, int]
   file_sample_collisions: dict[str, list[str]]
@@ -52,6 +58,8 @@ class ImportProcResult:
   processed_imports: set[str]
   counts: ImportCounts
   obs_ids_path: str | None
+  validation: BatchResult
+  rows_read: int
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,8 @@ class WorkerArgs:
   dry_run: bool
   # The local dir where workers save observation ids for the coordinator.
   obs_ids_dir: str
+  # The compiled node-level validation rules (PROTOTYPE).
+  validation_engine: NodeEngine
 
 
 @dataclass(frozen=True)
@@ -108,6 +118,7 @@ def run_import_task(task: ImportTask, args: WorkerArgs) -> ImportProcResult:
       shard_tag=part_shard_tag(task.part.index) if task.part else "")
   importer = create_importer_for_file(config, input_file, graph_writer, nodes,
                                       task.part)
+  importer.validation = NodeValidation(args.validation_engine)
   try:
     importer.do_import()
   except BaseException:
@@ -128,4 +139,6 @@ def run_import_task(task: ImportTask, args: WorkerArgs) -> ImportProcResult:
       processed_imports=graph_writer.processed_imports(),
       counts=importer.counts,
       obs_ids_path=obs_ids_path,
+      validation=importer.validation.result,
+      rows_read=importer.rows_read,
   )

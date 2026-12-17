@@ -23,6 +23,7 @@ from stats.graph.data import Triple
 from stats.graph.nodes import Nodes
 from stats.report.model.summary import DateRange
 from stats.report.model.summary import ValidationErrorType
+from stats.validation.node_validation import NodeValidation
 from stats.writer.graph_writer import GraphWriter
 from util.filesystem import File
 
@@ -252,6 +253,12 @@ class Importer:
     # what it is about to write with count_observations() or
     # count_nodes_from_triples().
     self.counts = ImportCounts()
+    # Set by the worker to validate the nodes the importer reads (PROTOTYPE).
+    # Importers pass it each chunk before any row is dropped.
+    self.validation: NodeValidation | None = None
+    # CSV data rows read, so that the rows of a file's parts can be numbered
+    # from the start of the file.
+    self.rows_read = 0
 
   def count_observations(self, observations_df: pd.DataFrame) -> ImportCounts:
     """Counts a chunk of observation rows about to be written.

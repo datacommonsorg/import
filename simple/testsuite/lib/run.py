@@ -211,12 +211,13 @@ def handshake_path(gcs_root: str) -> str:
 
 
 def _read_output(paths: _Paths, error: dict | None) -> dict:
-  """Reads the run's records, handshake and ingestion report into canonical form."""
+  """Reads the run's records, handshake and reports into canonical form."""
   fake_gcs.download_dir(paths.output, paths.local_out)
   handshake_text = fake_gcs.read_text(handshake_path(paths.gcs_root))
+  reports_dir = os.path.join(paths.local_out, "preprocessor_reports",
+                             WORKFLOW_ID)
   ingestion_report = _read_json(
-      os.path.join(paths.local_out, "preprocessor_reports", WORKFLOW_ID,
-                   "ingestion_report.json"))
+      os.path.join(reports_dir, "ingestion_report.json"))
   tokens = {
       paths.input: "<input>",
       paths.output: "<output>",
@@ -232,6 +233,9 @@ def _read_output(paths: _Paths, error: dict | None) -> dict:
           canonical.normalize_ingestion_report(ingestion_report, tokens),
       "error":
           None,
+      # Not an e2e aspect: the ingestion report's validation block has it.
+      "validation_output":
+          _read_json(os.path.join(reports_dir, "validation_output.json")),
   }
   if error:
     output["error"] = {

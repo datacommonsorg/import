@@ -14,5 +14,7 @@
 """Input and metadata validation.
 
 Layout:
-  validation  Metadata referential-integrity validation (MetadataValidator).
+  validation       Metadata referential-integrity validation (MetadataValidator).
+  node_validation  Node-level validation of the imported data with the Import
+                   Validation node engine (PROTOTYPE; see VALIDATION.md).
 """

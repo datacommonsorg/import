@@ -23,6 +23,7 @@ import time
 import traceback
 from typing import Callable
 
+from import_validation.nodes import NodeEngine
 from stats.config.config import ImportConfig
 from stats.import_worker import ImportProcResult
 from stats.import_worker import ImportTask
@@ -203,6 +204,7 @@ def run_multiprocess_imports(
     config_model: ImportConfig,
     jsonld_dir_name: str,
     dry_run: bool,
+    validation_engine: NodeEngine,
     merge_file: Callable[[File, list[ImportProcResult]], None],
     discard_part_outputs: Callable[[File, list[ImportProcResult]], None],
 ) -> tuple[CrossFileCollisions | None, list[FileFailure]]:
@@ -234,6 +236,7 @@ def run_multiprocess_imports(
         jsonld_dir_name=jsonld_dir_name,
         dry_run=dry_run,
         obs_ids_dir=obs_ids_dir,
+        validation_engine=validation_engine,
     )
     # (input file path, ids path) of every task with observations, in file
     # and then part order.
