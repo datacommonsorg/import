@@ -1,5 +1,8 @@
 .venv/
-.pytest_cache/
-__pycache__/
-*.pyc
-
+**/.pytest_cache/
+**/__pycache__/
+**/*.pyc
+**/*_test.py
+README.md
+Dockerfile
+cloudbuild.yaml
