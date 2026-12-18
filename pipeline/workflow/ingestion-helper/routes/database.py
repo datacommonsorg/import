@@ -45,6 +45,10 @@ class LockReleaseRequest(BaseModel):
     workflowId: str
 
 
+class SchemaVerifyRequest(BaseModel):
+    requiredMigration: str
+
+
 router = APIRouter(prefix="/database", tags=["database"])
 
 
@@ -172,3 +176,40 @@ def get_ingestion_lock_status(spanner: SpannerClient = Depends(get_spanner_clien
             status_code=500,
             detail=f"Failed to check lock status due to database error: {str(e)}"
         )
+
+
+@router.post("/schema/verify", response_model=BaseResponse)
+def verify_schema_migration(
+    req: SchemaVerifyRequest,
+    spanner: SpannerClient = Depends(get_spanner_client),
+):
+    """Verifies that the Spanner database has applied the required schema migration."""
+    required_migration = req.requiredMigration.strip()
+    if not required_migration:
+        raise HTTPException(
+            status_code=400,
+            detail="requiredMigration must not be empty.",
+        )
+
+    try:
+        has_migration = spanner.has_schema_migration(required_migration)
+    except Exception as e:
+        logging.error(f"Error verifying schema migration {required_migration}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Schema verification failed due to database error: {str(e)}",
+        )
+
+    if not has_migration:
+        logging.warning(
+            f"SCHEMA_MIGRATION_MISSING: required={required_migration}"
+        )
+        raise HTTPException(
+            status_code=412,
+            detail=(
+                f"Database schema is missing required migration {required_migration}. "
+                "Run 'datacommons admin migrate-db' before starting ingestion."
+            ),
+        )
+
+    return BaseResponse(status=ResponseStatus.OK)
