@@ -38,18 +38,18 @@ public class SpannerClient implements Serializable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SpannerClient.class);
   private static final Gson GSON = new Gson();
 
-  // Decrease batch size for observations (bigger rows)
-  private static final int SPANNER_BATCH_SIZE_BYTES = 500 * 1024;
+  // Target ~1 MiB batches for high-throughput Spanner writes.
+  private static final int SPANNER_BATCH_SIZE_BYTES = 1024 * 1024;
   // Maximum size for a single string column value in Spanner (characters)
   public static final int MAX_SPANNER_STRING_COLUMN_SIZE = 2621440;
   // Maximum size for a single bytes column value in Spanner (10MB)
   public static final int MAX_SPANNER_COLUMN_SIZE = 10 * 1024 * 1024;
-  // Increase batch size for Nodes/Edges (smaller rows)
+  // Pack up to 2,000 rows per commit.
   private static final int SPANNER_MAX_NUM_ROWS = 2000;
-  // Higher value ensures this limit is not encountered before MaxNumRows
-  private static final int SPANNER_MAX_NUM_MUTATIONS = 10000;
-  // Use more rows for sorting/batching to limit batch to fewer splits
-  private static final int SPANNER_GROUPING_FACTOR = 3000;
+  // Keep estimated mutations per commit well under Spanner's 80k limit (accounting for indexes).
+  private static final int SPANNER_MAX_NUM_MUTATIONS = 5000;
+  // Sort/group up to 1,000 batches per bundle in GatherSortCreateBatches (safe for 4+ vCPU workers).
+  private static final int SPANNER_GROUPING_FACTOR = 1000;
   // Commit deadline for spanner writes. Use large value for bigger batches.
   private static final int SPANNER_COMMIT_DEADLINE_SECONDS = 120;
   // Timeout for Partitioned DML deletes (e.g., TimeSeries/Edge cascade deletes).
@@ -193,12 +193,10 @@ public class SpannerClient implements Serializable {
             .withProjectId(gcpProjectId)
             .withInstanceId(spannerInstanceId)
             .withDatabaseId(ValueProvider.StaticValueProvider.of(spannerDatabaseId))
-            // Note: add parameter tuning here based on the size of mutations and latency
-            // requirements.
-            // .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
-            // .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
-            // .withGroupingFactor(SPANNER_GROUPING_FACTOR)
-            // .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
+            .withBatchSizeBytes(SPANNER_BATCH_SIZE_BYTES)
+            .withMaxNumRows(SPANNER_MAX_NUM_ROWS)
+            .withMaxNumMutations(SPANNER_MAX_NUM_MUTATIONS)
+            .withGroupingFactor(SPANNER_GROUPING_FACTOR)
             .withCommitDeadline(Duration.standardSeconds(SPANNER_COMMIT_DEADLINE_SECONDS))
             .withLowPriority();
 
