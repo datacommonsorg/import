@@ -40,7 +40,7 @@ RUN pip3 install -r ./import/simple/requirements.txt \
              /usr/local/lib/
 
 # #### Stage 2: Minimal distroless runtime (no shell, dpkg, coreutils, ncurses). ####
-FROM gcr.io/distroless/cc-debian13 AS runner
+FROM gcr.io/distroless/cc-debian13:nonroot AS runner
 
 ARG ENV
 ENV ENV=${ENV}
@@ -48,21 +48,27 @@ ENV LD_LIBRARY_PATH="/usr/local/lib"
 ENV PYTHONPATH="/workspace/import/simple"
 ENV PYTHONDONTWRITEBYTECODE=1
 
+# Switch to root briefly so WORKDIR creates /workspace owned by root:root
+# rather than writable by the runtime nonroot user.
+USER 0:0
 WORKDIR /workspace
 
-COPY --from=builder /usr/local /usr/local
+COPY --from=builder --chown=root:root /usr/local /usr/local
 
 # Copy only the packages the preprocessor runs (stats.main imports stats, util
 # and kg_util). New directories under simple/ stay out of the image unless they
 # are added here.
-COPY stats/ ./import/simple/stats/
-COPY util/ ./import/simple/util/
-COPY kg_util/ ./import/simple/kg_util/
+COPY --chown=root:root stats/ ./import/simple/stats/
+COPY --chown=root:root util/ ./import/simple/util/
+COPY --chown=root:root kg_util/ ./import/simple/kg_util/
 
 # Copy Python entrypoint (distroless has no shell).
-COPY run.py .
+COPY --chown=root:root run.py .
 
-# Verify Python stdlib C extensions and preprocessor imports work in distroless.
+# Built-in nonroot user from gcr.io/distroless/cc-debian13:nonroot (numeric for K8s).
+USER 65532:65532
+
+# Verify Python stdlib C extensions and preprocessor imports work in distroless as nonroot.
 RUN ["/usr/local/bin/python3", "-c", "import ssl, zlib, ctypes, xml.parsers.expat, lzma, numpy, pandas, pydantic, google.cloud.storage, stats.main, stats.runner"]
 
 ENTRYPOINT ["/usr/local/bin/python3", "/workspace/run.py"]
