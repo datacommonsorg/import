@@ -29,6 +29,14 @@ from stats.import_worker import ImportProcResult
 from stats.importers import file_split
 from stats.importers.factory import create_importer_for_file
 from stats.importers.importer import count_nodes_from_triples
+from stats.multivm import OBS_IDS_DIR_NAME
+from stats.multivm import Phase
+from stats.multivm import read_all_reduce_results
+from stats.multivm import read_all_shard_manifests
+from stats.multivm import ShardManifest
+from stats.multivm import TaskSummaryRecord
+from stats.multivm import write_reduce_result
+from stats.multivm import write_shard_manifest
 from stats.report.model.summary import FileSummary
 from stats.report.model.summary import NodeCounts
 from stats.report.model.summary import RunMode
@@ -37,6 +45,9 @@ from stats.report.model.summary import ValidationErrorType
 from stats.report.summary_generator import SummaryGenerator
 from stats.validation.validation import MetadataValidator
 from stats.writer.jsonld_stream_writer import JsonLdStreamWriter
+from stats.writer.obs_id_collisions import merge_cross_file_collisions
+from stats.writer.obs_id_collisions import NUM_HASH_BUCKETS
+from stats.writer.obs_id_collisions import reduce_bucket_collisions
 from stats.writer.workflow_handoff import failure_error
 from stats.writer.workflow_handoff import write_workflow_handoff
 from util.filesystem import Dir
@@ -61,6 +72,11 @@ class Runner:
       import_names: Optional[list[str]] = None,
       max_workers: Optional[int] = None,
       split_file_bytes: Optional[int] = None,
+      shard_index: int = 0,
+      shard_count: int = 1,
+      phase: str = Phase.ALL,
+      run_id: Optional[str] = None,
+      reduce_wait_timeout_s: float = 600.0,
   ) -> None:
     """Sets up the output dir; run() reads the config and the input dir.
 
@@ -72,12 +88,33 @@ class Runner:
       split_file_bytes: Files larger than this are imported in parts, in
         parallel (see `file_split.num_parts`). Defaults to
         `file_split.SPLIT_FILE_BYTES`.
+      shard_index: 0-based index of this Cloud Batch task/shard.
+      shard_count: Total number of Cloud Batch tasks/shards (1 = single-VM).
+      phase: Execution phase: "all" (single-VM), "map", or "reduce".
+      run_id: Deterministic identifier shared across shards in multi-VM mode
+        (defaults to WORKFLOW_EXECUTION_ID or "default").
+      reduce_wait_timeout_s: Max seconds shard 0 waits for peer reduce shards.
     """
     if max_workers is not None and max_workers < 1:
       raise ValueError(f"max_workers must be at least 1, got {max_workers}")
     if split_file_bytes is not None and split_file_bytes < 1:
       raise ValueError(
           f"split_file_bytes must be at least 1, got {split_file_bytes}")
+    if shard_count < 1:
+      raise ValueError(f"shard_count must be at least 1, got {shard_count}")
+    if not (0 <= shard_index < shard_count):
+      raise ValueError(
+          f"shard_index must be in [0, {shard_count}), got {shard_index}")
+    try:
+      phase_enum = Phase(phase)
+    except ValueError as e:
+      raise ValueError(
+          f"phase must be one of {[p.value for p in Phase]}, got {phase!r}"
+      ) from e
+    if shard_count > 1 and phase_enum == Phase.ALL:
+      raise ValueError(
+          "Multi-VM mode (shard_count > 1) requires phase='map' or "
+          "phase='reduce'")
 
     if not input_dir_path:
       raise ValueError("input_dir must be specified")
@@ -95,6 +132,11 @@ class Runner:
     # input or output dir is on GCS.
     self.max_workers: int | None = max_workers
     self.split_file_bytes = split_file_bytes
+    self.shard_index = shard_index
+    self.shard_count = shard_count
+    self.phase = phase_enum
+    self.run_id = run_id
+    self.reduce_wait_timeout_s = reduce_wait_timeout_s
     # Set by _load_config().
     self.input_dir: Dir | None = None
     self.config: Config | None = None
@@ -106,6 +148,8 @@ class Runner:
     # Errors in input files, each with its file, so the report can put them
     # under the file's folder and provenance.
     self._file_errors: list[tuple[File, FileValidationError]] = []
+    # Per-shard task summaries accumulated during map phase.
+    self._shard_task_summaries: list[TaskSummaryRecord] = []
 
     # A dry run writes the report and handshake but no JSON-LD: the workflow
     # stops after preprocessing, so nothing reads it.
@@ -127,6 +171,13 @@ class Runner:
   def run(self):
     self.summary_generator.set_execution_metadata(start_time=_utc_now(),
                                                   output_dir=self.output_dir)
+    if self.phase == Phase.MAP:
+      self._run_map_phase()
+      return
+    if self.phase == Phase.REDUCE:
+      self._run_reduce_phase()
+      return
+
     try:
       self._load_config()
 
@@ -160,6 +211,247 @@ class Runner:
     finally:
       if self.graph_writer:  # Collisions are logged even if the run failed.
         self.graph_writer.log_collision_summary()
+
+  def _multivm_run_id(self) -> str:
+    return self.run_id or os.getenv("WORKFLOW_EXECUTION_ID") or "default"
+
+  def _multivm_staging_dir(self, create: bool = True) -> Dir:
+    return self.output_dir.open_dir(f"multivm_runs/{self._multivm_run_id()}",
+                                    create=create)
+
+  def _multivm_jsonld_dir_name(self) -> str:
+    import_name = "_".join(self.import_names).replace("/", "_")
+    return f"{import_name}_{self._multivm_run_id()}"
+
+  def _run_map_phase(self) -> None:
+    """Runs one shard of the multi-VM map phase.
+
+    Imports this shard's deterministically assigned (file, part) tasks, writes
+    shard-prefixed JSON-LD shards and hash-bucketed observation IDs to shared
+    storage, and writes a shard manifest JSON. Skips runner-level triples,
+    final summary report, and workflow handoff (handled in reduce phase).
+    """
+    try:
+      self._load_config()
+      jsonld_dir_name = self._multivm_jsonld_dir_name()
+      # Ensure the shared jsonld run folder exists (no-op on GCS).
+      self.output_dir.open_dir("jsonld", create=True).open_dir(jsonld_dir_name,
+                                                               create=True)
+      self.graph_writer = JsonLdStreamWriter(self.output_dir,
+                                             self.import_names,
+                                             self.config,
+                                             jsonld_dir_name=jsonld_dir_name,
+                                             dry_run=self.dry_run)
+
+      csv_files, mcf_files = self._find_and_filter_input_files()
+      logging.info("Shard %d/%d discovered %d CSV and %d MCF files",
+                   self.shard_index, self.shard_count, len(csv_files),
+                   len(mcf_files))
+
+      # Partition CSV header validation across shards so each CSV is checked
+      # once across the cluster.
+      shard_csvs = [
+          f for i, f in enumerate(csv_files)
+          if i % self.shard_count == self.shard_index
+      ]
+      self._validate_all_headers(shard_csvs)
+
+      files = mcf_files + csv_files
+      staging_dir = self._multivm_staging_dir(create=True)
+      obs_ids_dir = staging_dir.open_dir(OBS_IDS_DIR_NAME, create=True)
+
+      if files:
+        parts_by_path = file_split.plan_splits(
+            files,
+            self.config,
+            self.max_workers * self.shard_count,
+            self.split_file_bytes,
+        )
+        _, failures = worker_pool.run_multiprocess_imports(
+            files,
+            parts_by_path,
+            max_workers=self.max_workers,
+            output_dir_path=self.output_dir.full_path(),
+            import_names=self.import_names,
+            config_model=self.config.model,
+            jsonld_dir_name=jsonld_dir_name,
+            dry_run=self.dry_run,
+            merge_file=self._merge_map_file_results,
+            discard_part_outputs=self._discard_part_outputs,
+            shard_index=self.shard_index,
+            shard_count=self.shard_count,
+            obs_ids_root_path=obs_ids_dir.full_path(),
+        )
+        if failures:
+          worker_pool.raise_for_failures(failures)
+
+      self.graph_writer.commit_and_close()
+
+      manifest = ShardManifest(
+          shard_index=self.shard_index,
+          shard_count=self.shard_count,
+          jsonld_dir_name=jsonld_dir_name,
+          file_paths={
+              fi: f.path for fi, f in enumerate(files)
+          },
+          processed_imports=sorted(self.graph_writer.processed_imports()),
+          file_collision_counts=dict(self.graph_writer.file_collision_counts),
+          file_sample_collisions=dict(self.graph_writer.file_sample_collisions),
+          sources=dict(self.nodes.sources),
+          provenances=dict(self.nodes.provenances),
+          task_summaries=list(self._shard_task_summaries),
+      )
+      write_shard_manifest(staging_dir, manifest)
+      logging.info("Shard %d/%d map phase complete.", self.shard_index,
+                   self.shard_count)
+    except (Exception, KeyboardInterrupt):
+      logging.exception("Shard %d/%d map phase failed", self.shard_index,
+                        self.shard_count)
+      if self.graph_writer:
+        self.graph_writer.close_after_error()
+      raise
+
+  def _combine_worker_results(self,
+                              results: list[ImportProcResult]) -> ImportCounts:
+    """Merges worker metadata/collisions and sums counts across `results`."""
+    for res in results:
+      self.nodes.merge_metadata(res.provenances, res.sources)
+      self.graph_writer.merge_worker(res.processed_imports,
+                                     res.file_collision_counts,
+                                     res.file_sample_collisions)
+    counts = results[0].counts
+    for res in results[1:]:
+      counts = counts.add(res.counts)
+    return counts
+
+  def _add_file_summary(self, file_path: str, folder: str, provenance_id: str,
+                        counts: ImportCounts) -> None:
+    """Adds a single file summary entry to the ingestion report."""
+    self.summary_generator.add_file_summary(
+        FileSummary(filePath=file_path,
+                    folder=folder,
+                    provenanceId=provenance_id,
+                    observations=counts.observations,
+                    dateRange=counts.date_range,
+                    nodes=NodeCounts(count=counts.nodes,
+                                     byType=dict(counts.nodes_by_type))))
+
+  def _merge_map_file_results(self, file: File,
+                              results: list[ImportProcResult]) -> None:
+    """Merges a map shard's task results for `file` into shard state."""
+    counts = self._combine_worker_results(results)
+    if self.import_names:
+      folder, provenance_id = self._report_folder_and_provenance(file)
+      self._shard_task_summaries.append(
+          TaskSummaryRecord(file_path=file.path,
+                            folder=folder,
+                            provenance_id=provenance_id,
+                            counts=counts))
+
+  def _run_reduce_phase(self) -> None:
+    """Runs one shard of the multi-VM reduce phase.
+
+    Each shard processes buckets where `bucket_id % shard_count == shard_index`
+    and writes `reduce_shard_<idx>.json`. Shard 0 waits for all reduce shards
+    and aggregates manifests + collisions into the final JSON-LD runner triples,
+    ingestion report, and workflow handoff.
+    """
+    try:
+      self._load_config()
+      staging_dir = self._multivm_staging_dir(create=False)
+      obs_ids_dir = staging_dir.open_dir(OBS_IDS_DIR_NAME, create=False)
+      manifests = read_all_shard_manifests(staging_dir, self.shard_count)
+
+      file_paths_by_id: dict[int, str] = {}
+      for manifest in manifests:
+        file_paths_by_id.update(manifest.file_paths)
+
+      assigned_buckets = [
+          b for b in range(NUM_HASH_BUCKETS)
+          if b % self.shard_count == self.shard_index
+      ]
+      logging.info("Reduce shard %d/%d checking %d hash buckets...",
+                   self.shard_index, self.shard_count, len(assigned_buckets))
+      bucket_collisions = reduce_bucket_collisions(obs_ids_dir,
+                                                   assigned_buckets,
+                                                   file_paths_by_id)
+      write_reduce_result(staging_dir, self.shard_index, bucket_collisions)
+      logging.info("Reduce shard %d/%d found %d cross-file collisions.",
+                   self.shard_index, self.shard_count, bucket_collisions.count)
+
+      if self.shard_index == 0:
+        self._finalize_multivm_run(staging_dir, manifests)
+    except (Exception, KeyboardInterrupt) as e:
+      logging.exception("Reduce shard %d/%d failed", self.shard_index,
+                        self.shard_count)
+      if self.shard_index == 0:
+        if self._failure_errors is None:
+          self._failure_errors = [failure_error(e)]
+        self._record_report_errors()
+        self._write_report(RunStatus.FAILURE)
+        write_workflow_handoff(self.graph_writer, self._failure_errors)
+      raise
+    finally:
+      if self.graph_writer:
+        self.graph_writer.log_collision_summary()
+
+  def _finalize_multivm_run(self, staging_dir: Dir,
+                            manifests: list[ShardManifest]) -> None:
+    """Aggregates all map manifests and reduce results on shard 0."""
+    reduce_results = read_all_reduce_results(
+        staging_dir,
+        self.shard_count,
+        wait_timeout_s=self.reduce_wait_timeout_s,
+    )
+    jsonld_dir_name = manifests[0].jsonld_dir_name
+    self.output_dir.open_dir("jsonld", create=True).open_dir(jsonld_dir_name,
+                                                             create=True)
+    self.graph_writer = JsonLdStreamWriter(self.output_dir,
+                                           self.import_names,
+                                           self.config,
+                                           jsonld_dir_name=jsonld_dir_name,
+                                           dry_run=self.dry_run)
+
+    csv_files, mcf_files = self._find_and_filter_input_files()
+    self._record_input_files(csv_files + mcf_files)
+
+    # Combine per-file counts across shards (a split file may span shards).
+    summaries_by_file: dict[str, TaskSummaryRecord] = {}
+    for manifest in manifests:
+      self.nodes.merge_metadata(manifest.provenances, manifest.sources)
+      self.graph_writer.merge_worker(set(manifest.processed_imports),
+                                     manifest.file_collision_counts,
+                                     manifest.file_sample_collisions)
+      for rec in manifest.task_summaries:
+        existing = summaries_by_file.get(rec.file_path)
+        if existing is None:
+          summaries_by_file[rec.file_path] = TaskSummaryRecord(
+              file_path=rec.file_path,
+              folder=rec.folder,
+              provenance_id=rec.provenance_id,
+              counts=rec.counts,
+          )
+        else:
+          existing.counts = existing.counts.add(rec.counts)
+
+    for file_path in sorted(summaries_by_file):
+      rec = summaries_by_file[file_path]
+      self._add_file_summary(rec.file_path, rec.folder, rec.provenance_id,
+                             rec.counts)
+
+    cross_collisions = merge_cross_file_collisions(reduce_results)
+    if cross_collisions.count:
+      logging.warning(
+          "Found %d observation @id collisions between files, or between parts"
+          " of a split file: they produce identical observation ids.",
+          cross_collisions.count)
+      self.graph_writer.merge_collisions(cross_collisions.file_counts,
+                                         cross_collisions.file_samples)
+
+    self._write_runner_triples_and_validate()
+    self.graph_writer.commit_and_close()
+    self._write_report(RunStatus.SUCCESS)
+    write_workflow_handoff(self.graph_writer)
 
   def _record_input_files(self, files: list[File]) -> None:
     """Records each matched input file in the ingestion report."""
@@ -309,15 +601,7 @@ class Runner:
   def _merge_file_results(self, file: File,
                           results: list[ImportProcResult]) -> None:
     """Merges the results of `file`'s tasks: the whole file, or its parts."""
-    for res in results:
-      self.nodes.merge_metadata(res.provenances, res.sources)
-      self.graph_writer.merge_worker(res.processed_imports,
-                                     res.file_collision_counts,
-                                     res.file_sample_collisions)
-    # One summary for the file: its parts' counts, added up.
-    counts = results[0].counts
-    for res in results[1:]:
-      counts = counts.add(res.counts)
+    counts = self._combine_worker_results(results)
     self._record_file_summary(file, counts)
 
   def _record_file_summary(self, file: File, counts: ImportCounts) -> None:
@@ -326,24 +610,10 @@ class Runner:
     if not self.import_names:
       return
     folder, provenance_id = self._report_folder_and_provenance(file)
-    self.summary_generator.add_file_summary(
-        FileSummary(filePath=file.path,
-                    folder=folder,
-                    provenanceId=provenance_id,
-                    observations=counts.observations,
-                    dateRange=counts.date_range,
-                    nodes=NodeCounts(count=counts.nodes,
-                                     byType=dict(counts.nodes_by_type))))
+    self._add_file_summary(file.path, folder, provenance_id, counts)
 
-  def _run_imports_and_export_jsonld(self):
-    self.graph_writer = JsonLdStreamWriter(self.output_dir,
-                                           self.import_names,
-                                           self.config,
-                                           dry_run=self.dry_run)
-
-    # Run data imports (CSV and MCF)
-    self._run_all_data_imports()
-
+  def _write_runner_triples_and_validate(self) -> None:
+    """Writes runner-level triples (Provenance, Source, StatVarGroup) and validates."""
     # Generate triples from nodes grouped by provenance directory and write directly
     for prov_dir, triples in self.nodes.triples_by_provenance_dir().items():
       # Every triple is counted. "" (no import: the generated StatVarGroups) is
@@ -355,6 +625,17 @@ class Runner:
 
     # Perform strict metadata validation before committing and closing
     MetadataValidator(self.config, self.nodes).validate()
+
+  def _run_imports_and_export_jsonld(self):
+    self.graph_writer = JsonLdStreamWriter(self.output_dir,
+                                           self.import_names,
+                                           self.config,
+                                           dry_run=self.dry_run)
+
+    # Run data imports (CSV and MCF)
+    self._run_all_data_imports()
+
+    self._write_runner_triples_and_validate()
 
 
 def _utc_now() -> str:
