@@ -19,6 +19,7 @@ import com.google.cloud.spanner.Struct;
 import java.io.Serializable;
 import java.util.List;
 import java.util.Set;
+import org.datacommons.ingestion.data.LinkedEdge;
 
 /**
  * Immutable canonical record representing a single row in the Spanner LinkedEdge table.
@@ -44,6 +45,16 @@ public record LinkedEdgeRecord(
 
   public static final Set<String> WRITABLE_COLUMNS =
       Set.of(COL_PREDICATE, COL_ANCESTOR, COL_CHILD_TYPE, COL_CHILD, COL_PROVENANCE);
+
+  /** Adapts forward ingestion's domain {@link LinkedEdge} POJO. */
+  public static LinkedEdgeRecord from(LinkedEdge linkedEdge) {
+    return new LinkedEdgeRecord(
+        linkedEdge.getPredicate(),
+        linkedEdge.getAncestor(),
+        linkedEdge.getChildType(),
+        linkedEdge.getChild(),
+        linkedEdge.getProvenance());
+  }
 
   /** Adapts a historical Spanner {@link Struct} row from a snapshot read. */
   public static LinkedEdgeRecord from(Struct struct) {

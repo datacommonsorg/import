@@ -13,6 +13,7 @@ import com.google.gson.JsonParser;
 import java.util.List;
 import org.apache.beam.sdk.transforms.DoFn;
 import org.datacommons.ingestion.data.Edge;
+import org.datacommons.ingestion.data.LinkedEdge;
 import org.datacommons.ingestion.data.Node;
 import org.datacommons.ingestion.data.Observation;
 import org.datacommons.ingestion.data.TimeSeries;
@@ -90,6 +91,28 @@ public class SpannerClientTest {
     assertEquals(mutationMap.get("object_id").getString(), "dcid:object");
     assertEquals(mutationMap.get("provenance").getString(), "dcid:provenance");
     assertEquals(mutationMap.get("last_update_timestamp").toString(), "spanner.commit_timestamp()");
+  }
+
+  @Test
+  public void testToLinkedEdgeMutation() {
+    LinkedEdge linkedEdge =
+        LinkedEdge.builder()
+            .predicate("containedInPlace")
+            .ancestor("country/USA")
+            .childType("County")
+            .child("geoId/06075")
+            .provenance("dc/base/generated/Place")
+            .build();
+
+    Mutation mutation = spannerClient.toLinkedEdgeMutation(linkedEdge);
+
+    assertEquals("LinkedEdge", mutation.getTable());
+    var mutationMap = mutation.asMap();
+    assertEquals("containedInPlace", mutationMap.get("predicate").getString());
+    assertEquals("country/USA", mutationMap.get("ancestor").getString());
+    assertEquals("County", mutationMap.get("child_type").getString());
+    assertEquals("geoId/06075", mutationMap.get("child").getString());
+    assertEquals("dc/base/generated/Place", mutationMap.get("provenance").getString());
   }
 
   @Test
@@ -180,7 +203,8 @@ public class SpannerClientTest {
         emulatorClient.formatPartitionQuery(
             "SELECT * FROM TimeSeries WHERE provenance = '%s'", "dc/base/Test");
     assertEquals(
-        "@{spanner_emulator.disable_query_partitionability_check=true} SELECT * FROM TimeSeries WHERE provenance = 'dc/base/Test'",
+        "@{spanner_emulator.disable_query_partitionability_check=true} SELECT * FROM TimeSeries"
+            + " WHERE provenance = 'dc/base/Test'",
         query);
     assertTrue(query.startsWith("@{spanner_emulator.disable_query_partitionability_check=true}"));
   }
