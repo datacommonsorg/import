@@ -153,8 +153,8 @@ def main():
     parser.add_argument(
         "--deletion_timeout",
         type=float,
-        default=21600.0,
-        help="Timeout in seconds for Spanner deletion operations (default: 21600.0).",
+        default=43200.0,
+        help="Timeout in seconds for Spanner deletion operations (default: 43200.0).",
     )
     parser.add_argument(
         "--is_base_dc",

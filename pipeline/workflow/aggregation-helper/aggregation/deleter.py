@@ -26,9 +26,9 @@ from .common import (
     get_provenance_prefix,
 )
 
-# Default timeout for partitioned DML streaming RPCs (6 hours = 21600 seconds),
+# Default timeout for partitioned DML streaming RPCs (12 hours = 43200 seconds),
 # matching Cloud Run Job / Workflow execution limits.
-DEFAULT_DELETION_TIMEOUT_SECONDS = 21600.0
+DEFAULT_DELETION_TIMEOUT_SECONDS = 43200.0
 
 
 def _sql_string_list(values: Sequence[str]) -> str:

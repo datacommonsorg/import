@@ -249,7 +249,7 @@ run_aggregation_job:
                       - "--config_path"
                       - "aggregation/configs/base_dc/common.yaml"
             connector_params:
-              timeout: 21600
+              timeout: 43200
           result: aggregation_response
         except:
           as: agg_err
