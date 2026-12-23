@@ -14,6 +14,7 @@
 
 package org.datacommons.ingestion.spanner.model;
 
+import com.google.cloud.ByteArray;
 import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Value;
@@ -45,6 +46,18 @@ public record TimeSeriesRecord(
   public static final String COL_LAST_UPDATE_TIMESTAMP = "last_update_timestamp";
   public static final String COL_ENTITY1 = "entity1";
   public static final String COL_PROVENANCE = "provenance";
+  public static final String COL_CONTENT_HASH = "content_hash";
+  public static final String COL_MAX_DATE = "max_date";
+
+  public static String compositeKey(
+      String variableMeasured, String entity1, String extraEntitiesId, String facetId) {
+    return String.join(
+        "\u001f",
+        variableMeasured != null ? variableMeasured : "",
+        entity1 != null ? entity1 : "",
+        extraEntitiesId != null ? extraEntitiesId : "",
+        facetId != null ? facetId : "");
+  }
 
   public static final List<String> READ_COLUMNS =
       List.of(COL_VARIABLE_MEASURED, COL_EXTRA_ENTITIES_ID, COL_FACET_ID, COL_ENTITIES, COL_FACET);
@@ -108,6 +121,20 @@ public record TimeSeriesRecord(
 
   /** Builds the canonical Spanner Mutation for this record. */
   public Mutation toMutation(String tableName) {
+    return baseMutationBuilder(tableName).build();
+  }
+
+  /** Builds a Spanner Mutation that also populates incremental diff metadata columns. */
+  public Mutation toMutationWithHash(String tableName, byte[] contentHash, String maxDate) {
+    return baseMutationBuilder(tableName)
+        .set(COL_CONTENT_HASH)
+        .to(contentHash != null ? ByteArray.copyFrom(contentHash) : null)
+        .set(COL_MAX_DATE)
+        .to(maxDate)
+        .build();
+  }
+
+  private Mutation.WriteBuilder baseMutationBuilder(String tableName) {
     return Mutation.newInsertOrUpdateBuilder(tableName)
         .set(COL_VARIABLE_MEASURED)
         .to(variableMeasured)
@@ -121,8 +148,7 @@ public record TimeSeriesRecord(
         .set(COL_FACET)
         .to(facet != null ? Value.json(facet) : Value.json(null))
         .set(COL_LAST_UPDATE_TIMESTAMP)
-        .to(Value.COMMIT_TIMESTAMP)
-        .build();
+        .to(Value.COMMIT_TIMESTAMP);
   }
 
   private static void addPropertyIfNotEmpty(JsonObject json, String property, String value) {

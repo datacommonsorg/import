@@ -66,4 +66,19 @@ public interface IngestionPipelineOptions extends SpannerPipelineOptions {
   String getSpannerObservationTableName();
 
   void setSpannerObservationTableName(String tableName);
+
+  @Description(
+      "When true, diff incoming TimeSeries/Observation/Edge rows against Spanner and write only"
+          + " changes instead of deleting and rewriting the provenance.")
+  @Default.Boolean(false)
+  boolean getIncrementalWrite();
+
+  void setIncrementalWrite(boolean incrementalWrite);
+
+  @Description(
+      "When true and incrementalWrite is enabled, use Spanner Data Boost for provenance reads.")
+  @Default.Boolean(true)
+  boolean getUseDataBoost();
+
+  void setUseDataBoost(boolean useDataBoost);
 }

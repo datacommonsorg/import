@@ -105,6 +105,20 @@
             "helpText": "Local Spanner emulator host override (e.g. localhost:15000).",
             "paramType": "TEXT",
             "isOptional": true
+        },
+        {
+            "name": "incrementalWrite",
+            "label": "Incremental Write",
+            "helpText": "When true, diff incoming rows against Spanner (using Data Boost) and write only changes instead of deleting and rewriting.",
+            "paramType": "TEXT",
+            "isOptional": true
+        },
+        {
+            "name": "useDataBoost",
+            "label": "Use Spanner Data Boost",
+            "helpText": "When true and incrementalWrite is enabled, use Spanner Data Boost for provenance reads.",
+            "paramType": "TEXT",
+            "isOptional": true
         }
     ]
 }
