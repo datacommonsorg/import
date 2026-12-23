@@ -363,6 +363,51 @@ class TestSpannerClient(unittest.TestCase):
         client = SpannerClient("project", "instance", "database")
         self.assertIsNone(client.get_import_version_record("imp1"))
 
+    @patch('google.cloud.spanner.Client')
+    def test_has_schema_migration_present(self, mock_spanner_client):
+        mock_instance = MagicMock()
+        mock_db = MagicMock()
+        mock_spanner_client.return_value.instance.return_value = mock_instance
+        mock_instance.database.return_value = mock_db
+
+        mock_snapshot = MagicMock()
+        mock_db.snapshot.return_value.__enter__.return_value = mock_snapshot
+        mock_snapshot.execute_sql.side_effect = [[[1]], [[1]]]
+
+        client = SpannerClient("project", "instance", "database")
+        self.assertTrue(client.has_schema_migration("2026-09-14T19:53:25Z"))
+        self.assertEqual(mock_snapshot.execute_sql.call_count, 2)
+
+    @patch('google.cloud.spanner.Client')
+    def test_has_schema_migration_missing_table(self, mock_spanner_client):
+        mock_instance = MagicMock()
+        mock_db = MagicMock()
+        mock_spanner_client.return_value.instance.return_value = mock_instance
+        mock_instance.database.return_value = mock_db
+
+        mock_snapshot = MagicMock()
+        mock_db.snapshot.return_value.__enter__.return_value = mock_snapshot
+        mock_snapshot.execute_sql.return_value = []
+
+        client = SpannerClient("project", "instance", "database")
+        self.assertFalse(client.has_schema_migration("2026-09-14T19:53:25Z"))
+        self.assertEqual(mock_snapshot.execute_sql.call_count, 1)
+
+    @patch('google.cloud.spanner.Client')
+    def test_has_schema_migration_missing_row(self, mock_spanner_client):
+        mock_instance = MagicMock()
+        mock_db = MagicMock()
+        mock_spanner_client.return_value.instance.return_value = mock_instance
+        mock_instance.database.return_value = mock_db
+
+        mock_snapshot = MagicMock()
+        mock_db.snapshot.return_value.__enter__.return_value = mock_snapshot
+        mock_snapshot.execute_sql.side_effect = [[[1]], []]
+
+        client = SpannerClient("project", "instance", "database")
+        self.assertFalse(client.has_schema_migration("2026-09-14T19:53:25Z"))
+        self.assertEqual(mock_snapshot.execute_sql.call_count, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

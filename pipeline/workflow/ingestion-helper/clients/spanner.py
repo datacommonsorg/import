@@ -707,4 +707,27 @@ class SpannerClient:
             logging.error(f"Error reverting import state for '{short_name}': {e}")
             return False
 
+    def has_schema_migration(self, creation_timestamp: str) -> bool:
+        """Returns True if SchemaMigrations exists and contains `creation_timestamp`."""
+        with self.database.snapshot(multi_use=True) as snapshot:
+            table_rows = list(
+                snapshot.execute_sql(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema IN ('', 'public') "
+                    "AND table_name = 'SchemaMigrations' LIMIT 1"
+                )
+            )
+            if not table_rows:
+                return False
+
+            migration_rows = list(
+                snapshot.execute_sql(
+                    "SELECT 1 FROM SchemaMigrations "
+                    "WHERE CreationTimestamp = @creationTimestamp LIMIT 1",
+                    params={"creationTimestamp": creation_timestamp},
+                    param_types={"creationTimestamp": STRING},
+                )
+            )
+            return bool(migration_rows)
+
 

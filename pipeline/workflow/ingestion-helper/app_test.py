@@ -642,5 +642,58 @@ class TestMain(unittest.TestCase):
                 any("INGESTION_LOCK_HELD_100PCT_CRITICAL" in r.getMessage()
                     for r in cm.records))
 
+    def test_verify_schema_migration_ok(self):
+        mock_spanner_client = MagicMock()
+        mock_spanner_client.has_schema_migration.return_value = True
+        app.dependency_overrides[get_spanner_client] = lambda: mock_spanner_client
+
+        response = client.post(
+            "/database/schema/verify",
+            json={"requiredMigration": "2026-09-14T19:53:25Z"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "OK")
+        mock_spanner_client.has_schema_migration.assert_called_once_with(
+            "2026-09-14T19:53:25Z"
+        )
+
+    def test_verify_schema_migration_missing_returns_412(self):
+        mock_spanner_client = MagicMock()
+        mock_spanner_client.has_schema_migration.return_value = False
+        app.dependency_overrides[get_spanner_client] = lambda: mock_spanner_client
+
+        response = client.post(
+            "/database/schema/verify",
+            json={"requiredMigration": "2026-09-14T19:53:25Z"},
+        )
+        self.assertEqual(response.status_code, 412)
+        self.assertIn("2026-09-14T19:53:25Z", response.json()["detail"])
+        self.assertIn("datacommons admin migrate-db", response.json()["detail"])
+
+    def test_verify_schema_migration_empty_returns_400(self):
+        mock_spanner_client = MagicMock()
+        app.dependency_overrides[get_spanner_client] = lambda: mock_spanner_client
+
+        response = client.post(
+            "/database/schema/verify",
+            json={"requiredMigration": "   "},
+        )
+        self.assertEqual(response.status_code, 400)
+        mock_spanner_client.has_schema_migration.assert_not_called()
+
+    def test_verify_schema_migration_db_error_returns_500(self):
+        mock_spanner_client = MagicMock()
+        mock_spanner_client.has_schema_migration.side_effect = RuntimeError(
+            "Spanner unavailable"
+        )
+        app.dependency_overrides[get_spanner_client] = lambda: mock_spanner_client
+
+        response = client.post(
+            "/database/schema/verify",
+            json={"requiredMigration": "2026-09-14T19:53:25Z"},
+        )
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("Spanner unavailable", response.json()["detail"])
+
 if __name__ == '__main__':
     unittest.main()
