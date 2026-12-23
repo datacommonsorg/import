@@ -19,6 +19,7 @@ import com.google.cloud.spanner.Mutation;
 import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Value;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import org.datacommons.ingestion.data.Node;
@@ -49,7 +50,11 @@ public record NodeRecord(
   /** Adapts forward ingestion's domain {@link Node} POJO. */
   public static NodeRecord from(Node node) {
     return new NodeRecord(
-        node.getSubjectId(), node.getValue(), node.getBytes(), node.getName(), node.getTypes());
+        node.getSubjectId(),
+        node.getValue(),
+        node.getBytes(),
+        node.getName(),
+        node.getTypes() == null ? null : new ArrayList<>(node.getTypes()));
   }
 
   /** Adapts a historical Spanner {@link Struct} row from a snapshot read. */
@@ -59,7 +64,7 @@ public record NodeRecord(
         struct.isNull(COL_VALUE) ? null : struct.getString(COL_VALUE),
         struct.isNull(COL_BYTES) ? null : struct.getBytes(COL_BYTES),
         struct.isNull(COL_NAME) ? null : struct.getString(COL_NAME),
-        struct.isNull(COL_TYPES) ? null : struct.getStringList(COL_TYPES));
+        struct.isNull(COL_TYPES) ? null : new ArrayList<>(struct.getStringList(COL_TYPES)));
   }
 
   /** Builds the canonical Spanner Mutation for this record. */

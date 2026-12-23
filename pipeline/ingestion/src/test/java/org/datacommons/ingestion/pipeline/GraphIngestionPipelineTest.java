@@ -1,6 +1,7 @@
 package org.datacommons.ingestion.pipeline;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -271,6 +272,27 @@ public class GraphIngestionPipelineTest implements Serializable {
         captured.stream().filter(m -> m.getTable().equals("Observation")).count();
     assertEquals(2, timeSeriesCount);
     assertEquals(3, observationCount);
+  }
+
+  @Test
+  public void testBuildPipelineIncrementalTfRecordThrowsUnsupportedOperationException() {
+    IngestionPipelineOptions options = PipelineOptionsFactory.as(IngestionPipelineOptions.class);
+    options.setImportList(
+        "[{\"importName\": \"testImport\", \"graphPath\": \"/tmp/graph.tfrecord*\"}]");
+    options.setProjectId("test-project");
+    options.setSpannerInstanceId("test-instance");
+    options.setSpannerDatabaseId("test-database");
+    options.setIncrementalWrite(true);
+
+    SpannerWriteResult mockWriteResult =
+        mock(SpannerWriteResult.class, withSettings().serializable());
+    SpannerClient mockSpannerClient = new MockSpannerClient(mockWriteResult);
+
+    UnsupportedOperationException thrown =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> GraphIngestionPipeline.buildPipeline(pipeline, options, mockSpannerClient));
+    assertEquals("Incremental write is not supported for TFRECORD imports", thrown.getMessage());
   }
 
   private static McfOptimizedGraph createOptimizedGraph(
