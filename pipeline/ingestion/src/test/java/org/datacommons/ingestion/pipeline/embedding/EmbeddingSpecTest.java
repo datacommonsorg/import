@@ -42,7 +42,8 @@ public class EmbeddingSpecTest {
             "text-embedding-005",
             "RETRIEVAL_QUERY",
             nodeTypes,
-            NodeFilterType.NO_FILTER);
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ List.of());
 
     assertEquals(List.of("StatisticalVariable", "Topic"), spec.getNodeTypeNames());
   }
@@ -58,7 +59,8 @@ public class EmbeddingSpecTest {
                 "text-embedding-005",
                 "RETRIEVAL_QUERY",
                 Map.of("Topic", List.of("name")),
-                NodeFilterType.NO_FILTER));
+                NodeFilterType.NO_FILTER,
+                /* excludedNodeTypes= */ List.of()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -69,7 +71,8 @@ public class EmbeddingSpecTest {
                 "text-embedding-005",
                 "RETRIEVAL_QUERY",
                 Map.of("Topic", List.of("name")),
-                NodeFilterType.NO_FILTER));
+                NodeFilterType.NO_FILTER,
+                /* excludedNodeTypes= */ List.of()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -80,7 +83,8 @@ public class EmbeddingSpecTest {
                 " ",
                 "RETRIEVAL_QUERY",
                 Map.of("Topic", List.of("name")),
-                NodeFilterType.NO_FILTER));
+                NodeFilterType.NO_FILTER,
+                /* excludedNodeTypes= */ List.of()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -91,18 +95,8 @@ public class EmbeddingSpecTest {
                 "text-embedding-005",
                 "",
                 Map.of("Topic", List.of("name")),
-                NodeFilterType.NO_FILTER));
-
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new EmbeddingSpec(
-                "base_text_embedding",
-                "NodeEmbeddingModel",
-                "text-embedding-005",
-                "RETRIEVAL_QUERY",
-                Map.of(),
-                NodeFilterType.NO_FILTER));
+                NodeFilterType.NO_FILTER,
+                /* excludedNodeTypes= */ List.of()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -113,7 +107,8 @@ public class EmbeddingSpecTest {
                 "text-embedding-005",
                 "RETRIEVAL_QUERY",
                 Map.of(" ", List.of("name")),
-                NodeFilterType.NO_FILTER));
+                NodeFilterType.NO_FILTER,
+                /* excludedNodeTypes= */ List.of()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -124,6 +119,49 @@ public class EmbeddingSpecTest {
                 "text-embedding-005",
                 "RETRIEVAL_QUERY",
                 Map.of("Topic", List.of("name")),
-                null));
+                /* nodeFilterType= */ null,
+                /* excludedNodeTypes= */ List.of()));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new EmbeddingSpec(
+                "entity_embedding",
+                "NodeEmbeddingModel",
+                "text-embedding-005",
+                "RETRIEVAL_QUERY",
+                /* nodeTypes= */ Map.of(),
+                NodeFilterType.NO_FILTER,
+                List.of(" ")));
+  }
+
+  @Test
+  public void testExcludedNodeTypesSpec_validWhenNodeTypesNullOrEmpty() {
+    EmbeddingSpec exclusionSpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            /* nodeTypes= */ null,
+            NodeFilterType.NO_FILTER,
+            List.of("Quantity", "Observation"));
+
+    assertEquals(Map.of(), exclusionSpec.nodeTypes());
+    assertEquals(List.of(), exclusionSpec.getNodeTypeNames());
+    assertEquals(List.of("Quantity", "Observation"), exclusionSpec.excludedNodeTypes());
+
+    EmbeddingSpec allTypesSpec =
+        new EmbeddingSpec(
+            "entity_embedding",
+            "NodeEmbeddingModel",
+            "text-embedding-005",
+            "RETRIEVAL_QUERY",
+            /* nodeTypes= */ null,
+            NodeFilterType.NO_FILTER,
+            /* excludedNodeTypes= */ null);
+
+    assertEquals(Map.of(), allTypesSpec.nodeTypes());
+    assertEquals(List.of(), allTypesSpec.excludedNodeTypes());
   }
 }

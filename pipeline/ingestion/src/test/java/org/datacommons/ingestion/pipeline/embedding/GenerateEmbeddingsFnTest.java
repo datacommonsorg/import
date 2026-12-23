@@ -60,7 +60,8 @@ public class GenerateEmbeddingsFnTest implements Serializable {
           "text-embedding-005",
           "RETRIEVAL_QUERY",
           Map.of("StatisticalVariable", List.of("subject_id", "name")),
-          NodeFilterType.NO_FILTER);
+          NodeFilterType.NO_FILTER,
+          /* excludedNodeTypes= */ List.of());
 
   private static final EmbeddingContent COUNT_PERSON_CONTENT =
       new EmbeddingContent(

@@ -1,0 +1,433 @@
+{
+  "specs": [
+    {
+      "embedding_label": "base_text_embedding",
+      "model_name": "NodeEmbeddingModel",
+      "model_endpoint": "text-embedding-005",
+      "task_type": "RETRIEVAL_QUERY",
+      "node_types": {
+        "StatisticalVariable": [
+          "subject_id",
+          "name"
+        ],
+        "Topic": [
+          "subject_id",
+          "name"
+        ]
+      },
+      "node_filter_type": "NO_FILTER"
+    },
+    {
+      "embedding_label": "type_embedding",
+      "model_name": "NodeEmbeddingModel",
+      "model_endpoint": "text-embedding-005",
+      "task_type": "RETRIEVAL_QUERY",
+      "node_types": {
+        "Class": [
+          "name",
+          "description"
+        ]
+      },
+      "node_filter_type": "ENTITY_TYPES"
+    },
+    {
+      "embedding_label": "entity_embedding",
+      "model_name": "NodeEmbeddingModel",
+      "model_endpoint": "text-embedding-005",
+      "task_type": "RETRIEVAL_QUERY",
+      "node_types": {
+        "FireEvent": [
+          "name"
+        ],
+        "S2CellLevel10": [
+          "name"
+        ],
+        "CensusBlockGroup": [
+          "name"
+        ],
+        "Village": [
+          "name"
+        ],
+        "DroughtEvent": [
+          "name"
+        ],
+        "AdministrativeArea4": [
+          "name"
+        ],
+        "PublicSchool": [
+          "name"
+        ],
+        "CensusTract": [
+          "name"
+        ],
+        "City": [
+          "name"
+        ],
+        "ProvisionalNode": [
+          "name"
+        ],
+        "ElementarySchool": [
+          "name"
+        ],
+        "AdministrativeArea": [
+          "name"
+        ],
+        "AdministrativeArea3": [
+          "name"
+        ],
+        "IPCCPlace_50": [
+          "name"
+        ],
+        "Place": [
+          "name"
+        ],
+        "GeoGridPlace_1Deg": [
+          "name"
+        ],
+        "PrivateSchool": [
+          "name"
+        ],
+        "AdministrativeArea2": [
+          "name"
+        ],
+        "Neighborhood": [
+          "name"
+        ],
+        "AdministrativeArea5": [
+          "name"
+        ],
+        "CensusCountyDivision": [
+          "name"
+        ],
+        "CensusZipCodeTabulationArea": [
+          "name"
+        ],
+        "LowerLayerSuperOutputArea": [
+          "name"
+        ],
+        "S2CellLevel11": [
+          "name"
+        ],
+        "WaterQualitySite": [
+          "name"
+        ],
+        "HighSchool": [
+          "name"
+        ],
+        "SchoolDistrict": [
+          "name"
+        ],
+        "MiddleSchool": [
+          "name"
+        ],
+        "CycloneEvent": [
+          "name"
+        ],
+        "EpaReportingFacility": [
+          "name"
+        ],
+        "CollegeOrUniversity": [
+          "name"
+        ],
+        "AirQualitySite": [
+          "name"
+        ],
+        "Municipality": [
+          "name"
+        ],
+        "EpaParentCompany": [
+          "name"
+        ],
+        "SecondarySchool": [
+          "name"
+        ],
+        "Town": [
+          "name"
+        ],
+        "AdministrativeArea1": [
+          "name"
+        ],
+        "County": [
+          "name"
+        ],
+        "UrbanOrgSchool": [
+          "name"
+        ],
+        "S2CellLevel9": [
+          "name"
+        ],
+        "ElementarySchoolDistrict": [
+          "name"
+        ],
+        "Glacier": [
+          "name"
+        ],
+        "EurostatNUTS3": [
+          "name"
+        ],
+        "Borough": [
+          "name"
+        ],
+        "TideGaugeStation": [
+          "name"
+        ],
+        "CensusCoreBasedStatisticalArea": [
+          "name"
+        ],
+        "District": [
+          "name"
+        ],
+        "Suburb": [
+          "name"
+        ],
+        "CommutingZone": [
+          "name"
+        ],
+        "SamplingStation": [
+          "name"
+        ],
+        "Parish": [
+          "name"
+        ],
+        "S2CellLevel8": [
+          "name"
+        ],
+        "StateComponent": [
+          "name"
+        ],
+        "HighSchoolDistrict": [
+          "name"
+        ],
+        "CongressionalDistrict": [
+          "name"
+        ],
+        "EurostatNUTS2": [
+          "name"
+        ],
+        "Currency": [
+          "name"
+        ],
+        "Country": [
+          "name"
+        ],
+        "Department": [
+          "name"
+        ],
+        "S2CellLevel7": [
+          "name"
+        ],
+        "GeoRegion": [
+          "name"
+        ],
+        "State": [
+          "name"
+        ],
+        "Region": [
+          "name"
+        ],
+        "EurostatNUTS1": [
+          "name"
+        ],
+        "Province": [
+          "name"
+        ],
+        "Governorate": [
+          "name"
+        ],
+        "Commune": [
+          "name"
+        ],
+        "FederalSubject": [
+          "name"
+        ],
+        "PowerPlant": [
+          "name"
+        ],
+        "SubRegion": [
+          "name"
+        ],
+        "Locality": [
+          "name"
+        ],
+        "DistrictMunicipality": [
+          "name"
+        ],
+        "Prefecture": [
+          "name"
+        ],
+        "Canton": [
+          "name"
+        ],
+        "Sector": [
+          "name"
+        ],
+        "Oblast": [
+          "name"
+        ],
+        "PlanningArea": [
+          "name"
+        ],
+        "UNGeoRegion": [
+          "name"
+        ],
+        "CensusDivision": [
+          "name"
+        ],
+        "StatisticalRegion": [
+          "name"
+        ],
+        "Continent": [
+          "name"
+        ],
+        "Emirate": [
+          "name"
+        ],
+        "AutonomousRegion": [
+          "name"
+        ],
+        "CensusRegion": [
+          "name"
+        ],
+        "Division": [
+          "name"
+        ],
+        "Island": [
+          "name"
+        ],
+        "Quater": [
+          "name"
+        ],
+        "SpecialAdministrativeRegion": [
+          "name"
+        ],
+        "USMetropolitanDivision": [
+          "name"
+        ],
+        "ContinentalUnion": [
+          "name"
+        ],
+        "GeoCoordinates": [
+          "name"
+        ],
+        "VehicleCrashIncident": [
+          "name"
+        ],
+        "HeatTemperatureEvent": [
+          "name"
+        ],
+        "ThunderstormWindEvent": [
+          "name"
+        ],
+        "GeoGridPlace_4KM": [
+          "name"
+        ],
+        "FloodEvent": [
+          "name"
+        ],
+        "ColdTemperatureEvent": [
+          "name"
+        ],
+        "HailEvent": [
+          "name"
+        ],
+        "StormEpisode": [
+          "name"
+        ],
+        "WildlandFireEvent": [
+          "name"
+        ],
+        "FlashFloodEvent": [
+          "name"
+        ],
+        "HighWindEvent": [
+          "name"
+        ],
+        "WinterStormEvent": [
+          "name"
+        ],
+        "WinterWeatherEvent": [
+          "name"
+        ],
+        "TornadoEvent": [
+          "name"
+        ],
+        "HeavySnowEvent": [
+          "name"
+        ],
+        "ABSStatisticalAreaLevel1": [
+          "name"
+        ],
+        "StatisticalPopulation": [
+          "name"
+        ],
+        "ICD10Code": [
+          "name"
+        ],
+        "MarineThunderstormWindEvent": [
+          "name"
+        ],
+        "HeatEvent": [
+          "name"
+        ],
+        "HeavyRainEvent": [
+          "name"
+        ],
+        "StrongWindEvent": [
+          "name"
+        ],
+        "ElectricUtility": [
+          "name"
+        ],
+        "PowerPlantUnit": [
+          "name"
+        ],
+        "ExcessiveHeatEvent": [
+          "name"
+        ],
+        "ExtremeColdWindChillEvent": [
+          "name"
+        ],
+        "LightningEvent": [
+          "name"
+        ],
+        "ColdWindChillEvent": [
+          "name"
+        ],
+        "DenseFogEvent": [
+          "name"
+        ],
+        "BlizzardEvent": [
+          "name"
+        ],
+        "FrostFreezeEvent": [
+          "name"
+        ],
+        "GeoGridPlace_0.25Deg": [
+          "name"
+        ],
+        "IceStormEvent": [
+          "name"
+        ],
+        "HighSurfEvent": [
+          "name"
+        ],
+        "FunnelCloudEvent": [
+          "name"
+        ],
+        "WildfireEvent": [
+          "name"
+        ],
+        "UDISEBlock": [
+          "name"
+        ],
+        "TropicalStormEvent": [
+          "name"
+        ],
+        "WaterspoutEvent": [
+          "name"
+        ]
+      },
+      "node_filter_type": "NO_FILTER"
+    }
+  ]
+}
