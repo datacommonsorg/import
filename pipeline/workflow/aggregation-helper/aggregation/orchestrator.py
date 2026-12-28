@@ -170,7 +170,7 @@ class OrchestratorConfig:
     generate_stat_var_groups: bool = True
     generate_topic_list_edges: bool = False
     max_parallel_imports: int = 3
-    deletion_timeout: float = 21600.0
+    deletion_timeout: float = 43200.0
 
 
 class AggregationOrchestrator:
