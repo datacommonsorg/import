@@ -23,7 +23,9 @@ import static org.mockito.Mockito.when;
 
 import com.google.cloud.spanner.ResultSet;
 import com.google.cloud.spanner.ResultSets;
+import com.google.cloud.spanner.Struct;
 import com.google.cloud.spanner.Type;
+import com.google.cloud.spanner.Value;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -119,6 +121,52 @@ public class ReadAndWriteShardAndSummaryTest {
     assertTrue(
         ReadAndWriteShardFn.formatShardPath("gs://bucket/snap", "KeyValueStore", 0, 2, "a1b2c3d4")
             .endsWith("/tables/KeyValueStore/KeyValueStore-part-00000-of-00002-a1b2c3d4.avro"));
+  }
+
+  @Test
+  public void writeShard_closesChannelAndDeletesPartialAttemptWhenHeaderWriteFails() {
+    ResultSet singleRow =
+        ResultSets.forRows(
+            STRUCT_TYPE,
+            List.of(
+                Struct.newBuilder().set("key").to("k1").set("value").to(Value.json(null)).build()));
+    AtomicBoolean channelClosed = new AtomicBoolean(false);
+    WritableByteChannel failingChannel =
+        new WritableByteChannel() {
+          @Override
+          public int write(ByteBuffer src) throws IOException {
+            throw new IOException("header write failed");
+          }
+
+          @Override
+          public boolean isOpen() {
+            return !channelClosed.get();
+          }
+
+          @Override
+          public void close() {
+            channelClosed.set(true);
+          }
+        };
+    AtomicBoolean deleted = new AtomicBoolean(false);
+
+    IOException err =
+        assertThrows(
+            IOException.class,
+            () ->
+                ReadAndWriteShardFn.writeShard(
+                    singleRow,
+                    SIMPLE_SPEC,
+                    () -> failingChannel,
+                    () -> deleted.set(true),
+                    0,
+                    1,
+                    System.nanoTime(),
+                    null));
+
+    assertEquals("header write failed", err.getMessage());
+    assertTrue("Channel must be closed when Avro header write fails", channelClosed.get());
+    assertTrue("Failed unique attempt file must be deleted on header error", deleted.get());
   }
 
   @Test

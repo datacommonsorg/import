@@ -20,7 +20,6 @@ import com.google.cloud.spanner.ResultSet;
 import com.google.common.io.CountingOutputStream;
 import io.grpc.Context;
 import java.io.BufferedOutputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.channels.Channels;
@@ -158,24 +157,22 @@ public final class ReadAndWriteShardFn
     Context timeoutCtx = SpannerClientFactory.createTimeoutContext();
     Context prevCtx = timeoutCtx.attach();
     WriteOutcome outcome;
-    try {
-      BatchReadOnlyTransaction txn =
-          batchClient.batchReadOnlyTransaction(task.batchTransactionId());
-      try (ResultSet rs = txn.execute(task.partition())) {
-        ResourceId resourceId = FileSystems.matchNewResource(shardPath, false);
-        outcome =
-            writeShard(
-                rs,
-                task.tableSpec(),
-                () -> FileSystems.create(resourceId, MimeTypes.BINARY),
-                () ->
-                    FileSystems.delete(
-                        List.of(resourceId), MoveOptions.StandardMoveOptions.IGNORE_MISSING_FILES),
-                task.partitionIndex(),
-                task.totalPartitions(),
-                startNanos,
-                arrayNullElementsDropped::inc);
-      }
+    try (BatchReadOnlyTransaction txn =
+            batchClient.batchReadOnlyTransaction(task.batchTransactionId());
+        ResultSet rs = txn.execute(task.partition())) {
+      ResourceId resourceId = FileSystems.matchNewResource(shardPath, false);
+      outcome =
+          writeShard(
+              rs,
+              task.tableSpec(),
+              () -> FileSystems.create(resourceId, MimeTypes.BINARY),
+              () ->
+                  FileSystems.delete(
+                      List.of(resourceId), MoveOptions.StandardMoveOptions.IGNORE_MISSING_FILES),
+              task.partitionIndex(),
+              task.totalPartitions(),
+              startNanos,
+              arrayNullElementsDropped::inc);
     } finally {
       timeoutCtx.detach(prevCtx);
     }
@@ -231,47 +228,41 @@ public final class ReadAndWriteShardFn
       return new WriteOutcome(0L, 0L, false, 0L);
     }
 
-    WritableByteChannel channel = null;
-    BufferedOutputStream bos = null;
-    DataFileWriter<ResultSet> dfw = null;
     try {
-      channel = channelSupplier.open();
-      CountingOutputStream countingOut =
-          new CountingOutputStream(Channels.newOutputStream(channel));
-      bos = new BufferedOutputStream(countingOut, OUTPUT_BUFFER_BYTES);
+      long rowCount = 0L;
       ResultSetDatumWriter datumWriter =
           new ResultSetDatumWriter(tableSpec, arrayNullDroppedCallback);
-      dfw = new DataFileWriter<>(datumWriter);
-      dfw.setCodec(CodecFactory.snappyCodec());
-      dfw.setSyncInterval(SYNC_INTERVAL_BYTES);
-      dfw.create(tableSpec.toAvroSchema(), bos);
+      try (WritableByteChannel channel = channelSupplier.open();
+          CountingOutputStream countingOut =
+              new CountingOutputStream(Channels.newOutputStream(channel));
+          BufferedOutputStream bos = new BufferedOutputStream(countingOut, OUTPUT_BUFFER_BYTES)) {
+        try (DataFileWriter<ResultSet> dfw = new DataFileWriter<>(datumWriter)) {
+          dfw.setCodec(CodecFactory.snappyCodec());
+          dfw.setSyncInterval(SYNC_INTERVAL_BYTES);
+          dfw.create(tableSpec.toAvroSchema(), bos);
 
-      long rowCount = 0L;
-      long nextProgressLog = PROGRESS_LOG_INTERVAL_ROWS;
-      do {
-        dfw.append(rs);
-        if (++rowCount == nextProgressLog) {
-          double sec = Math.max((System.nanoTime() - startNanos) / 1e9, 1e-6);
-          LOG.info(
-              "Progress {}/{} ({}): rows={}, rate={} rows/s",
-              partitionIndex,
-              totalPartitions,
-              tableSpec.tableName(),
-              rowCount,
-              String.format("%.0f", rowCount / sec));
-          nextProgressLog += PROGRESS_LOG_INTERVAL_ROWS;
+          long nextProgressLog = PROGRESS_LOG_INTERVAL_ROWS;
+          do {
+            dfw.append(rs);
+            if (++rowCount == nextProgressLog) {
+              double sec = Math.max((System.nanoTime() - startNanos) / 1e9, 1e-6);
+              LOG.info(
+                  "Progress {}/{} ({}): rows={}, rate={} rows/s",
+                  partitionIndex,
+                  totalPartitions,
+                  tableSpec.tableName(),
+                  rowCount,
+                  String.format("%.0f", rowCount / sec));
+              nextProgressLog += PROGRESS_LOG_INTERVAL_ROWS;
+            }
+          } while (rs.next());
         }
-      } while (rs.next());
-
-      // dfw.close() flushes the final Avro block and closes bos -> countingOut -> channel.
-      dfw.close();
-      dfw = null;
-      bos = null;
-      channel = null;
-      return new WriteOutcome(
-          rowCount, countingOut.getCount(), true, datumWriter.getArrayNullElementsDropped());
+        // Inner DataFileWriter.close() flushes the final Avro block and closes bos -> countingOut
+        // -> channel, so countingOut.getCount() reflects the finalized byte count.
+        return new WriteOutcome(
+            rowCount, countingOut.getCount(), true, datumWriter.getArrayNullElementsDropped());
+      }
     } catch (Throwable t) {
-      closeQuietly(dfw != null ? dfw : (bos != null ? bos : channel), t);
       if (failedOutputDeleter != null) {
         try {
           failedOutputDeleter.delete();
@@ -286,26 +277,17 @@ public final class ReadAndWriteShardFn
   /** Writes a valid 0-row schema-bearing SNAPPY Avro file for completely empty tables. */
   public static long writeEmptySchemaAvro(TableSpec tableSpec, ChannelSupplier channelSupplier)
       throws IOException {
-    CountingOutputStream countingOut =
-        new CountingOutputStream(Channels.newOutputStream(channelSupplier.open()));
-    BufferedOutputStream bos = new BufferedOutputStream(countingOut, OUTPUT_BUFFER_BYTES);
-    try (DataFileWriter<ResultSet> dfw =
-        new DataFileWriter<>(new ResultSetDatumWriter(tableSpec))) {
-      dfw.setCodec(CodecFactory.snappyCodec());
-      dfw.setSyncInterval(SYNC_INTERVAL_BYTES);
-      dfw.create(tableSpec.toAvroSchema(), bos);
-    }
-    return countingOut.getCount();
-  }
-
-  private static void closeQuietly(Closeable closeable, Throwable primary) {
-    if (closeable == null) {
-      return;
-    }
-    try {
-      closeable.close();
-    } catch (Throwable suppressed) {
-      primary.addSuppressed(suppressed);
+    try (WritableByteChannel channel = channelSupplier.open();
+        CountingOutputStream countingOut =
+            new CountingOutputStream(Channels.newOutputStream(channel));
+        BufferedOutputStream bos = new BufferedOutputStream(countingOut, OUTPUT_BUFFER_BYTES)) {
+      try (DataFileWriter<ResultSet> dfw =
+          new DataFileWriter<>(new ResultSetDatumWriter(tableSpec))) {
+        dfw.setCodec(CodecFactory.snappyCodec());
+        dfw.setSyncInterval(SYNC_INTERVAL_BYTES);
+        dfw.create(tableSpec.toAvroSchema(), bos);
+      }
+      return countingOut.getCount();
     }
   }
 

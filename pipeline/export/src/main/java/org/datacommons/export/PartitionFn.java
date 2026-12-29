@@ -41,8 +41,9 @@ import org.slf4j.LoggerFactory;
  * Inspects {@code INFORMATION_SCHEMA.COLUMNS} at {@code snapshotTime}, partitions each table with
  * Data Boost enabled and {@link Options.RpcPriority#LOW}, and emits {@link PartitionTask}s.
  *
- * <p>Intentionally omits {@code txn.cleanup()} / {@code txn.close()} so downstream workers can
- * execute the emitted partition tokens against the batch transaction.
+ * <p>Intentionally omits {@code txn.cleanup()} so downstream workers can execute the emitted
+ * partition tokens against the batch transaction; {@code txn.close()} only releases local
+ * resources.
  */
 public final class PartitionFn extends DoFn<String, PartitionFn.PartitionTask> {
 
@@ -106,45 +107,46 @@ public final class PartitionFn extends DoFn<String, PartitionFn.PartitionTask> {
     Context prevCtx = timeoutCtx.attach();
     try {
       com.google.cloud.Timestamp readTs = SpannerExporterMain.parseRfc3339Timestamp(snapshotTime);
-      BatchReadOnlyTransaction txn =
-          batchClient.batchReadOnlyTransaction(TimestampBound.ofReadTimestamp(readTs));
-      TableSpec tableSpec = TableSpec.fromInformationSchema(txn, tableName);
+      try (BatchReadOnlyTransaction txn =
+          batchClient.batchReadOnlyTransaction(TimestampBound.ofReadTimestamp(readTs))) {
+        TableSpec tableSpec = TableSpec.fromInformationSchema(txn, tableName);
 
-      List<Partition> partitions =
-          tableSpec.readMode() == TableSpec.ReadMode.PARTITION_READ
-              ? txn.partitionRead(
-                  PartitionOptions.getDefaultInstance(),
-                  tableSpec.tableName(),
-                  KeySet.all(),
-                  tableSpec.columnNames(),
-                  Options.dataBoostEnabled(true),
-                  Options.priority(Options.RpcPriority.LOW))
-              : txn.partitionQuery(
-                  PartitionOptions.getDefaultInstance(),
-                  Statement.of(tableSpec.buildSelectSql()),
-                  Options.dataBoostEnabled(true),
-                  Options.priority(Options.RpcPriority.LOW));
+        List<Partition> partitions =
+            tableSpec.readMode() == TableSpec.ReadMode.PARTITION_READ
+                ? txn.partitionRead(
+                    PartitionOptions.getDefaultInstance(),
+                    tableSpec.tableName(),
+                    KeySet.all(),
+                    tableSpec.columnNames(),
+                    Options.dataBoostEnabled(true),
+                    Options.priority(Options.RpcPriority.LOW))
+                : txn.partitionQuery(
+                    PartitionOptions.getDefaultInstance(),
+                    Statement.of(tableSpec.buildSelectSql()),
+                    Options.dataBoostEnabled(true),
+                    Options.priority(Options.RpcPriority.LOW));
 
-      int total = partitions.size();
-      LOG.info(
-          "Generated {} partitions for {} at {} in {}s (mode={})",
-          total,
-          tableSpec.tableName(),
-          snapshotTime,
-          String.format("%.2f", (System.nanoTime() - startNanos) / 1e9),
-          tableSpec.readMode());
+        int total = partitions.size();
+        LOG.info(
+            "Generated {} partitions for {} at {} in {}s (mode={})",
+            total,
+            tableSpec.tableName(),
+            snapshotTime,
+            String.format("%.2f", (System.nanoTime() - startNanos) / 1e9),
+            tableSpec.readMode());
 
-      if (total == 0) {
-        out.output(PartitionTask.emptySentinel(tableSpec, snapshotTime));
-        return;
-      }
+        if (total == 0) {
+          out.output(PartitionTask.emptySentinel(tableSpec, snapshotTime));
+          return;
+        }
 
-      BatchTransactionId batchTxnId = txn.getBatchTransactionId();
-      partitionsGenerated.inc(total);
-      for (int i = 0; i < total; i++) {
-        out.output(
-            new PartitionTask(
-                tableSpec, batchTxnId, partitions.get(i), i, total, snapshotTime, false));
+        BatchTransactionId batchTxnId = txn.getBatchTransactionId();
+        partitionsGenerated.inc(total);
+        for (int i = 0; i < total; i++) {
+          out.output(
+              new PartitionTask(
+                  tableSpec, batchTxnId, partitions.get(i), i, total, snapshotTime, false));
+        }
       }
     } finally {
       timeoutCtx.detach(prevCtx);
