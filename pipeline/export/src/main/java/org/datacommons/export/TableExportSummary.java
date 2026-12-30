@@ -41,9 +41,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Per-table {@code _EXPORT_SUMMARY.json} record, atomic finalization (partition completeness check,
- * duplicate attempt dedup + loser cleanup, 0-row fallback Avro, {@code _EXPORT_SUMMARY.json}
- * strictly before {@code _SUCCESS}), and Beam {@link WriteExportSummaryFn}.
+ * Per-table {@code _TABLE_EXPORT_SUMMARY.json} record, atomic finalization (partition completeness
+ * check, duplicate attempt dedup + loser cleanup, 0-row fallback Avro, {@code
+ * _TABLE_EXPORT_SUMMARY.json} strictly before {@code _SUCCESS}), and Beam {@link
+ * WriteExportSummaryFn}.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record TableExportSummary(
@@ -65,7 +66,7 @@ public record TableExportSummary(
     @JsonProperty("shards") List<ShardEntry> shards) {
 
   public static final String SUMMARY_VERSION = "1.0";
-  public static final String SUMMARY_FILENAME = "_EXPORT_SUMMARY.json";
+  public static final String SUMMARY_FILENAME = "_TABLE_EXPORT_SUMMARY.json";
   public static final String SUCCESS_FILENAME = "_SUCCESS";
 
   private static final Logger LOG = LoggerFactory.getLogger(TableExportSummary.class);

@@ -201,7 +201,7 @@ public class ReadAndWriteShardAndSummaryTest {
             null);
 
     String fallbackUri = prefix + "/tables/KeyValueStore/KeyValueStore-part-00000-of-00001.avro";
-    String summaryUri = prefix + "/tables/KeyValueStore/_EXPORT_SUMMARY.json";
+    String summaryUri = prefix + "/tables/KeyValueStore/_TABLE_EXPORT_SUMMARY.json";
     String successUri = prefix + "/tables/KeyValueStore/_SUCCESS";
 
     assertEquals(List.of(fallbackUri, summaryUri, successUri), writeOrder);
