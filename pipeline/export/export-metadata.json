@@ -1,0 +1,55 @@
+{
+  "name": "Spanner KG snapshot exporter",
+  "description": "Schema-agnostic Cloud Spanner to SNAPPY Avro snapshot exporter.",
+  "parameters": [
+    {
+      "name": "srcSpannerProjectId",
+      "label": "Source Spanner GCP Project ID",
+      "helpText": "Source GCP project ID hosting the Cloud Spanner instance.",
+      "paramType": "TEXT",
+      "isOptional": false
+    },
+    {
+      "name": "srcSpannerInstanceId",
+      "label": "Source Spanner Instance ID",
+      "helpText": "Source Cloud Spanner instance ID.",
+      "paramType": "TEXT",
+      "isOptional": false
+    },
+    {
+      "name": "srcSpannerDatabaseId",
+      "label": "Source Spanner Database ID",
+      "helpText": "Source Cloud Spanner database ID.",
+      "paramType": "TEXT",
+      "isOptional": false
+    },
+    {
+      "name": "snapshotTime",
+      "label": "Snapshot Timestamp (RFC3339)",
+      "helpText": "Exact read snapshot timestamp in RFC3339 format (e.g., 2026-12-29T08:00:00Z).",
+      "paramType": "TEXT",
+      "isOptional": false
+    },
+    {
+      "name": "destGcsPrefix",
+      "label": "Destination GCS Prefix",
+      "helpText": "Destination GCS output directory prefix (e.g., gs://my-snapshot-bucket/snapshots/2026_12_29_08_00_00).",
+      "paramType": "TEXT",
+      "isOptional": false
+    },
+    {
+      "name": "tables",
+      "label": "Tables (comma-separated)",
+      "helpText": "Optional comma-separated list of table names to export. When blank, all committed base tables are auto-discovered.",
+      "paramType": "TEXT",
+      "isOptional": true
+    },
+    {
+      "name": "excludeTables",
+      "label": "Exclude Tables (comma-separated)",
+      "helpText": "Optional comma-separated list of table names to exclude from export.",
+      "paramType": "TEXT",
+      "isOptional": true
+    }
+  ]
+}

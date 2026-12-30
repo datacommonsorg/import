@@ -20,6 +20,7 @@
   <modules>
     <module>data</module>
     <module>differ</module>
+    <module>export</module>
     <module>ingestion</module>
     <module>spanner</module>
     <module>util</module>
