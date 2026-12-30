@@ -8,9 +8,9 @@ This directory contains utility and operations scripts for the Data Commons impo
 
 | Script | Description |
 | :--- | :--- |
-| **[`run_ingestion.sh`](run_ingestion.sh)** | Triggers the Cloud Spanner ingestion workflow for an import via `ingestion-helper` (supports `--dry-run`). |
+| **[`run_ingestion.sh`](run_ingestion.sh)** | Triggers the Cloud Spanner ingestion workflow for an import (supports `--dry-run`, and `--dcp` for the Data Commons Platform workflow). |
 | **[`manage_lock.sh`](manage_lock.sh)** | Queries, releases, or force-acquires the global Spanner ingestion lock. |
-| **[`get_version.sh`](get_version.sh)** | Fetches the last `SUCCESS` version for a given import via `ingestion-helper`. |
+| **[`get_version.sh`](get_version.sh)** | Fetches the last `SUCCESS` version for a given import from Spanner. |
 
 ---
 
@@ -18,10 +18,12 @@ This directory contains utility and operations scripts for the Data Commons impo
 
 Triggers the `spanner-ingestion-workflow` for an import through the `ingestion-helper` service (`POST /imports/ingest`). The import is sent with `forceIngestion: true`, so it is ingested even if that version already succeeded. The script does not update the import's version in Spanner.
 
+With `--dcp`, it starts the Data Commons Platform (DCP) workflow, `main-dc-ingestion-workflow`, in `datcom-dcp-staging` or `datcom-dcp-prod`. Both workflows load into the same database and share the ingestion lock. You need `roles/workflows.invoker` on the DCP project.
+
 ### Syntax
 
 ```bash
-./pipeline/scripts/run_ingestion.sh <env> <importName> <latestVersion> [--dry-run]
+./pipeline/scripts/run_ingestion.sh <env> <importName> <latestVersion> [--dry-run] [--dcp]
 ```
 
 ### Arguments
@@ -29,7 +31,8 @@ Triggers the `spanner-ingestion-workflow` for an import through the `ingestion-h
 - **`env`** *(required)*: Target environment (`staging` or `prod`).
 - **`importName`** *(required)*: The import name (e.g. `USFed_ConstantMaturityRates_Test` or `scripts/us_fed/treasury_constant_maturity_rates:USFed_ConstantMaturityRates_Test`). If a `:` prefix is present, only the part after `:` is sent.
 - **`latestVersion`** *(required)*: Full GCS path (with wildcard) to the graph files to ingest (e.g. `'gs://datcom-prod-imports/scripts/us_fed/treasury_constant_maturity_rates/USFed_ConstantMaturityRates_Test/2025_12_17T02_30_27_233484_08_00/**/*.mcf*'`).
-- **`--dry-run`** *(optional)*: The helper resolves the import list and returns it without starting the workflow (`status: SKIPPED`).
+- **`--dry-run`** *(optional)*: The helper resolves the import list and returns it without starting the workflow (`status: SKIPPED`). With `--dcp`, the workflow starts, checks its input, and stops before it takes the lock or loads anything.
+- **`--dcp`** *(optional)*: Start the DCP workflow instead of calling the helper.
 
 ### Example
 
@@ -41,13 +44,13 @@ Triggers the `spanner-ingestion-workflow` for an import through the `ingestion-h
   --dry-run
 ```
 
-On success without `--dry-run`, the response has `status: SUBMITTED` and the workflow `executionName`.
+On success without `--dry-run`, the response has `status: SUBMITTED` and the workflow `executionName`. With `--dcp`, the script prints the execution name and the command to check on it.
 
 ---
 
 ## `manage_lock.sh`
 
-Queries or updates the global Spanner ingestion lock (`IngestionLock`) through the `ingestion-helper` service.
+Queries or updates the global ingestion lock (`IngestionLock`) in Spanner. Every workflow that loads into the database uses this lock, whichever project it runs in. You need read access to the `datcom-store` databases for `status`, and write access for `release` and `acquire`.
 
 ### Syntax
 
@@ -59,9 +62,9 @@ Queries or updates the global Spanner ingestion lock (`IngestionLock`) through t
 ### Arguments
 
 - **`mode`** *(required)*:
-  - `status`: Returns the current lock status and owner (`GET /database/lock/status`).
-  - `release`: Releases the lock held by `workflowId` (`POST /database/lock/release`). Fails if the lock is not held by that workflow.
-  - `acquire`: Force-assigns the lock to `workflowId`, even if another workflow holds it (`POST /database/lock/acquire` with `force: true`).
+  - `status`: Shows the current lock owner and when it got the lock.
+  - `release`: Releases the lock held by `workflowId`. Fails if the lock is not held by that workflow.
+  - `acquire`: Force-assigns the lock to `workflowId`, even if another workflow holds it.
 - **`env`** *(required)*: Target environment (`staging` or `prod`).
 - **`workflowId`** *(required for `release` / `acquire`)*: The Cloud Workflows execution ID.
 
@@ -91,7 +94,7 @@ Queries or updates the global Spanner ingestion lock (`IngestionLock`) through t
 
 ## `get_version.sh`
 
-Fetches the last `SUCCESS` version for an import from Spanner via the `ingestion-helper` service (`GET /imports/version`).
+Fetches the last `SUCCESS` version for an import from Spanner. You need read access to the `datcom-store` databases.
 
 ### Syntax
 

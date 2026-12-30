@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Fetches the last SUCCESSFUL version for a specific import via the
-# ingestion-helper service (GET /imports/version).
+# Fetches the last SUCCESSFUL version for a specific import from Spanner
+# (ImportVersionHistory). You need read access to the database.
 #
 # Usage:
 #   ./pipeline/scripts/get_version.sh <env: staging|prod> <importName>
@@ -22,15 +22,12 @@ if [ -z "$ENV" ] || [ -z "$IMPORT_NAME" ]; then
   exit 1
 fi
 
-LOCATION="us-central1"
-PROJECT_NUMBER="965988403328"
-
 case "${ENV_LC}" in
   staging)
-    HELPER_SERVICE="ingestion-helper-service-staging"
+    SPANNER_INSTANCE="dc-graph-staging"
     ;;
   prod|production)
-    HELPER_SERVICE="ingestion-helper-service"
+    SPANNER_INSTANCE="dc-graph-prod"
     ;;
   *)
     echo "Unknown environment: '${ENV}'. Supported environments: staging, prod"
@@ -38,24 +35,28 @@ case "${ENV_LC}" in
     ;;
 esac
 
-HELPER_URL="https://${HELPER_SERVICE}-${PROJECT_NUMBER}.${LOCATION}.run.app"
-
 # Clean import name if passed with script path prefix (e.g. scripts/foo:Bar -> Bar)
 CLEAN_IMPORT_NAME="${IMPORT_NAME##*:}"
 
-echo "Fetching last successful version for '${CLEAN_IMPORT_NAME}' in ${ENV} via ${HELPER_URL}/imports/version..."
+# The name goes into a SQL statement, so don't allow quotes or backslashes.
+case "${CLEAN_IMPORT_NAME}" in
+  *[\'\"\\]*)
+    echo "Invalid import name: ${CLEAN_IMPORT_NAME}"
+    exit 1
+    ;;
+esac
 
-HTTP_RESPONSE=$(curl -sS -w "\n%{http_code}" -G "${HELPER_URL}/imports/version" \
-  --data-urlencode "importName=${CLEAN_IMPORT_NAME}" \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token)" || true)
+echo "Fetching last successful version for '${CLEAN_IMPORT_NAME}' in ${ENV}..."
 
-HTTP_BODY=$(echo "${HTTP_RESPONSE}" | sed '$d')
-HTTP_STATUS=$(echo "${HTTP_RESPONSE}" | tail -n 1)
+RESULT="$(gcloud spanner databases execute-sql dc_graph \
+  --project=datcom-store \
+  --instance="${SPANNER_INSTANCE}" \
+  --sql="SELECT Version, WorkflowExecutionID, UpdateTimestamp FROM ImportVersionHistory
+    WHERE ImportName = '${CLEAN_IMPORT_NAME}' AND Status = 'SUCCESS'
+    ORDER BY UpdateTimestamp DESC LIMIT 1")"
 
-echo "Response (${HTTP_STATUS}):"
-echo "${HTTP_BODY}"
-
-if [ -z "${HTTP_STATUS}" ] || [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
-  echo "Error: Failed to fetch import version (HTTP ${HTTP_STATUS:-unknown})."
-  exit 1
+if [ -z "${RESULT}" ]; then
+  echo "No successful version found."
+else
+  echo "${RESULT}"
 fi
