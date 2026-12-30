@@ -52,7 +52,7 @@ if [ "${MODE_LC}" != "status" ] && [ -z "$WORKFLOW_ID" ]; then
 fi
 
 # The ID goes into a SQL statement, so only allow the characters that IDs use.
-if [ -n "$WORKFLOW_ID" ] && ! printf '%s' "$WORKFLOW_ID" | LC_ALL=C grep -Eqx '[A-Za-z0-9_-]+'; then
+if [ -n "$WORKFLOW_ID" ] && [[ ! "$WORKFLOW_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "Invalid workflow ID: '${WORKFLOW_ID}'. Only letters, numbers, '-' and '_' are allowed."
   exit 1
 fi

@@ -69,6 +69,14 @@ HELPER_URL="https://${HELPER_SERVICE}-${PROJECT_NUMBER}.${LOCATION}.run.app"
 # Clean import name if passed with script path prefix (e.g. scripts/foo:Bar -> Bar)
 CLEAN_IMPORT_NAME="${IMPORT_NAME##*:}"
 
+# Both values go into a JSON string, so don't allow quotes or backslashes.
+case "${CLEAN_IMPORT_NAME}${LATEST_VERSION}" in
+  *[\"\\]*)
+    echo "The import name and version can't contain double quotes or backslashes."
+    exit 1
+    ;;
+esac
+
 if [ "${USE_DCP}" = true ]; then
   MODE="INGEST"
   if [ "${DRY_RUN}" = true ]; then
