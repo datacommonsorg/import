@@ -1,17 +1,17 @@
 #!/bin/bash
 #
-# Queries or updates the global Spanner ingestion lock via the ingestion-helper service.
+# Queries or updates the global ingestion lock (IngestionLock) in Spanner.
+#
+# Every workflow that loads into the database uses this lock, whichever project
+# it runs in. You need write access to the database to release or acquire it.
 #
 # Modes:
-#   status   Returns the current lock status and owner workflow ID
-#            (GET /database/lock/status).
-#   release  Releases the lock held by <workflowId>
-#            (POST /database/lock/release).
+#   status   Shows the current lock owner and when it got the lock.
+#   release  Releases the lock held by <workflowId>.
 #   acquire  Force-assigns the lock to <workflowId>, even if another workflow
-#            holds it (POST /database/lock/acquire with force=true). Use this
-#            to hand the lock to a rerun workflow (e.g. after a previous
-#            workflow failed or was cancelled); the waiting workflow picks it
-#            up on its next poll.
+#            holds it. Use this to hand the lock to a rerun workflow (e.g.
+#            after a previous workflow failed or was cancelled); the waiting
+#            workflow picks it up on its next poll.
 #
 # Usage:
 #   ./pipeline/scripts/manage_lock.sh status <env: staging|prod>
@@ -51,39 +51,18 @@ if [ "${MODE_LC}" != "status" ] && [ -z "$WORKFLOW_ID" ]; then
   usage
 fi
 
-case "${MODE_LC}" in
-  status)
-    ENDPOINT="/database/lock/status"
-    HTTP_METHOD="GET"
-    ACTION="status"
-    ;;
-  release)
-    ENDPOINT="/database/lock/release"
-    HTTP_METHOD="POST"
-    PAYLOAD="{\"workflowId\": \"${WORKFLOW_ID}\"}"
-    ACTION="release"
-    ;;
-  acquire)
-    ENDPOINT="/database/lock/acquire"
-    HTTP_METHOD="POST"
-    PAYLOAD="{\"workflowId\": \"${WORKFLOW_ID}\", \"force\": true}"
-    ACTION="acquire"
-    ;;
-  *)
-    echo "Unknown mode: '${MODE}'. Supported modes: status, release, acquire"
-    usage
-    ;;
-esac
-
-LOCATION="us-central1"
-PROJECT_NUMBER="965988403328"
+# The ID goes into a SQL statement, so only allow the characters that IDs use.
+if [ -n "$WORKFLOW_ID" ] && ! printf '%s' "$WORKFLOW_ID" | LC_ALL=C grep -Eqx '[A-Za-z0-9_-]+'; then
+  echo "Invalid workflow ID: '${WORKFLOW_ID}'. Only letters, numbers, '-' and '_' are allowed."
+  exit 1
+fi
 
 case "${ENV_LC}" in
   staging)
-    HELPER_SERVICE="ingestion-helper-service-staging"
+    SPANNER_INSTANCE="dc-graph-staging"
     ;;
   prod|production)
-    HELPER_SERVICE="ingestion-helper-service"
+    SPANNER_INSTANCE="dc-graph-prod"
     ;;
   *)
     echo "Unknown environment: '${ENV}'. Supported environments: staging, prod"
@@ -91,31 +70,51 @@ case "${ENV_LC}" in
     ;;
 esac
 
-HELPER_URL="https://${HELPER_SERVICE}-${PROJECT_NUMBER}.${LOCATION}.run.app"
+LOCK_ID="global_ingestion_lock"
 
-if [ "${ACTION}" = "status" ]; then
-  echo "Fetching lock status in '${ENV}' via ${HELPER_URL}${ENDPOINT}..."
-  HTTP_RESPONSE=$(curl -sS -w "\n%{http_code}" -X GET "${HELPER_URL}${ENDPOINT}" \
-    -H "Authorization: Bearer $(gcloud auth print-identity-token)" || true)
-else
-  echo "Requesting lock ${ACTION} for workflow '${WORKFLOW_ID}' in '${ENV}' via ${HELPER_URL}..."
-  HTTP_RESPONSE=$(curl -sS -w "\n%{http_code}" -X "${HTTP_METHOD}" "${HELPER_URL}${ENDPOINT}" \
-    -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-    -H "Content-Type: application/json" \
-    -d "${PAYLOAD}" || true)
-fi
+# Runs a SQL statement. Extra arguments are passed to gcloud.
+run_sql() {
+  local sql="$1"
+  shift
+  gcloud spanner databases execute-sql dc_graph \
+    --project=datcom-store \
+    --instance="${SPANNER_INSTANCE}" \
+    --sql="${sql}" "$@"
+}
 
-HTTP_BODY=$(echo "${HTTP_RESPONSE}" | sed '$d')
-HTTP_STATUS=$(echo "${HTTP_RESPONSE}" | tail -n 1)
+# MAX makes this return one row even if the lock has never been used.
+show_lock() {
+  run_sql "SELECT IFNULL(MAX(LockOwner), '(lock is free)') AS LockOwner,
+      MAX(AcquiredTimestamp) AS AcquiredTimestamp,
+      TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), MAX(AcquiredTimestamp), MINUTE) AS MinutesHeld
+    FROM IngestionLock WHERE LockID = '${LOCK_ID}'"
+}
 
-echo "Response (${HTTP_STATUS}):"
-echo "${HTTP_BODY}"
+# The updates return the lock's row if they changed it, and nothing if they didn't.
+case "${MODE_LC}" in
+  status)
+    show_lock
+    exit 0
+    ;;
+  release)
+    CHANGED="$(run_sql "UPDATE IngestionLock SET LockOwner = NULL, AcquiredTimestamp = NULL
+      WHERE LockID = '${LOCK_ID}' AND LockOwner = '${WORKFLOW_ID}'
+      THEN RETURN LockID" --format='value(rows[0][0])')"
+    ;;
+  acquire)
+    CHANGED="$(run_sql "INSERT OR UPDATE INTO IngestionLock (LockID, LockOwner, AcquiredTimestamp)
+      VALUES ('${LOCK_ID}', '${WORKFLOW_ID}', PENDING_COMMIT_TIMESTAMP())
+      THEN RETURN LockID" --format='value(rows[0][0])')"
+    ;;
+  *)
+    echo "Unknown mode: '${MODE}'. Supported modes: status, release, acquire"
+    usage
+    ;;
+esac
 
-if [ -n "${HTTP_STATUS}" ] && [ "${HTTP_STATUS}" -ge 200 ] && [ "${HTTP_STATUS}" -lt 300 ]; then
-  if [ "${ACTION}" != "status" ]; then
-    echo "Successfully completed lock ${ACTION} for workflow '${WORKFLOW_ID}' in ${ENV}."
-  fi
-else
-  echo "Error: Failed to ${ACTION} lock (HTTP ${HTTP_STATUS:-unknown})."
+if [ "${CHANGED}" != "${LOCK_ID}" ]; then
+  echo "Error: Failed to ${MODE_LC} the lock. Workflow '${WORKFLOW_ID}' doesn't hold it in ${ENV}:"
+  show_lock
   exit 1
 fi
+echo "Successfully completed lock ${MODE_LC} for workflow '${WORKFLOW_ID}' in ${ENV}."
