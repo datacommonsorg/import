@@ -3,23 +3,23 @@
   "description": "Schema-agnostic Cloud Spanner to SNAPPY Avro snapshot exporter.",
   "parameters": [
     {
-      "name": "spannerProjectId",
-      "label": "Spanner GCP Project ID",
-      "helpText": "GCP project ID hosting the Cloud Spanner instance.",
+      "name": "srcSpannerProjectId",
+      "label": "Source Spanner GCP Project ID",
+      "helpText": "Source GCP project ID hosting the Cloud Spanner instance.",
       "paramType": "TEXT",
       "isOptional": false
     },
     {
-      "name": "instanceId",
-      "label": "Spanner Instance ID",
-      "helpText": "Cloud Spanner instance ID.",
+      "name": "srcSpannerInstanceId",
+      "label": "Source Spanner Instance ID",
+      "helpText": "Source Cloud Spanner instance ID.",
       "paramType": "TEXT",
       "isOptional": false
     },
     {
-      "name": "databaseId",
-      "label": "Spanner Database ID",
-      "helpText": "Cloud Spanner database ID.",
+      "name": "srcSpannerDatabaseId",
+      "label": "Source Spanner Database ID",
+      "helpText": "Source Cloud Spanner database ID.",
       "paramType": "TEXT",
       "isOptional": false
     },
@@ -31,9 +31,9 @@
       "isOptional": false
     },
     {
-      "name": "outputPrefix",
-      "label": "Output GCS Prefix",
-      "helpText": "Snapshot output directory prefix (e.g., gs://my-snapshot-bucket/snapshots/2026_12_29_08_00_00).",
+      "name": "destGcsPrefix",
+      "label": "Destination GCS Prefix",
+      "helpText": "Destination GCS output directory prefix (e.g., gs://my-snapshot-bucket/snapshots/2026_12_29_08_00_00).",
       "paramType": "TEXT",
       "isOptional": false
     },

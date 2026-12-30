@@ -96,7 +96,11 @@ public class ExportMetadataTest {
     Map<String, JsonNode> params = parseMetadataParameters();
     for (String required :
         new String[] {
-          "spannerProjectId", "instanceId", "databaseId", "snapshotTime", "outputPrefix"
+          "srcSpannerProjectId",
+          "srcSpannerInstanceId",
+          "srcSpannerDatabaseId",
+          "snapshotTime",
+          "destGcsPrefix"
         }) {
       JsonNode node = params.get(required);
       assertNotNull("Missing required parameter: " + required, node);

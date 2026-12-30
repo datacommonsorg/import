@@ -49,11 +49,11 @@ public class SpannerExporterMainTest {
 
   private static SpannerExporterMain.Options validOptions() {
     SpannerExporterMain.Options opts = PipelineOptionsFactory.as(SpannerExporterMain.Options.class);
-    opts.setSpannerProjectId("my-spanner-project");
-    opts.setInstanceId("my-instance");
-    opts.setDatabaseId("my_db");
+    opts.setSrcSpannerProjectId("my-spanner-project");
+    opts.setSrcSpannerInstanceId("my-instance");
+    opts.setSrcSpannerDatabaseId("my_db");
     opts.setSnapshotTime("2026-12-29T08:00:00Z");
-    opts.setOutputPrefix("gs://my-bucket/snapshots/2026_12_29_08_00_00");
+    opts.setDestGcsPrefix("gs://my-bucket/snapshots/2026_12_29_08_00_00");
     return opts;
   }
 
@@ -62,22 +62,22 @@ public class SpannerExporterMainTest {
     SpannerExporterMain.validateOptions(validOptions());
 
     SpannerExporterMain.Options blankProject = validOptions();
-    blankProject.setSpannerProjectId("   ");
+    blankProject.setSrcSpannerProjectId("   ");
     assertThrows(
         IllegalArgumentException.class, () -> SpannerExporterMain.validateOptions(blankProject));
 
     SpannerExporterMain.Options blankInstance = validOptions();
-    blankInstance.setInstanceId("");
+    blankInstance.setSrcSpannerInstanceId("");
     assertThrows(
         IllegalArgumentException.class, () -> SpannerExporterMain.validateOptions(blankInstance));
 
     SpannerExporterMain.Options blankDb = validOptions();
-    blankDb.setDatabaseId(null);
+    blankDb.setSrcSpannerDatabaseId(null);
     assertThrows(
         IllegalArgumentException.class, () -> SpannerExporterMain.validateOptions(blankDb));
 
     SpannerExporterMain.Options blankPrefix = validOptions();
-    blankPrefix.setOutputPrefix("");
+    blankPrefix.setDestGcsPrefix("");
     assertThrows(
         IllegalArgumentException.class, () -> SpannerExporterMain.validateOptions(blankPrefix));
 

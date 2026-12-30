@@ -40,23 +40,23 @@ public final class SpannerExporterMain {
 
   /** Pipeline options synchronized 1:1 with {@code export-metadata.json}. */
   public interface Options extends PipelineOptions {
-    @Description("GCP project ID hosting the Cloud Spanner instance.")
+    @Description("Source GCP project ID hosting the Cloud Spanner instance.")
     @Validation.Required
-    String getSpannerProjectId();
+    String getSrcSpannerProjectId();
 
-    void setSpannerProjectId(String value);
+    void setSrcSpannerProjectId(String value);
 
-    @Description("Cloud Spanner instance ID.")
+    @Description("Source Cloud Spanner instance ID.")
     @Validation.Required
-    String getInstanceId();
+    String getSrcSpannerInstanceId();
 
-    void setInstanceId(String value);
+    void setSrcSpannerInstanceId(String value);
 
-    @Description("Cloud Spanner database ID.")
+    @Description("Source Cloud Spanner database ID.")
     @Validation.Required
-    String getDatabaseId();
+    String getSrcSpannerDatabaseId();
 
-    void setDatabaseId(String value);
+    void setSrcSpannerDatabaseId(String value);
 
     @Description("Exact read snapshot timestamp in RFC3339 format (e.g., 2026-12-29T08:00:00Z).")
     @Validation.Required
@@ -64,11 +64,11 @@ public final class SpannerExporterMain {
 
     void setSnapshotTime(String value);
 
-    @Description("Snapshot output prefix (tables written under <outputPrefix>/tables/<Table>/).")
+    @Description("Destination GCS prefix (tables written under <destGcsPrefix>/tables/<Table>/).")
     @Validation.Required
-    String getOutputPrefix();
+    String getDestGcsPrefix();
 
-    void setOutputPrefix(String value);
+    void setDestGcsPrefix(String value);
 
     @Description(
         "Optional comma-separated list of table names to export; when blank, all committed base"
@@ -94,10 +94,10 @@ public final class SpannerExporterMain {
   }
 
   static void validateOptions(Options options) {
-    requireNonBlank("--spannerProjectId", options.getSpannerProjectId());
-    requireNonBlank("--instanceId", options.getInstanceId());
-    requireNonBlank("--databaseId", options.getDatabaseId());
-    requireNonBlank("--outputPrefix", options.getOutputPrefix());
+    requireNonBlank("--srcSpannerProjectId", options.getSrcSpannerProjectId());
+    requireNonBlank("--srcSpannerInstanceId", options.getSrcSpannerInstanceId());
+    requireNonBlank("--srcSpannerDatabaseId", options.getSrcSpannerDatabaseId());
+    requireNonBlank("--destGcsPrefix", options.getDestGcsPrefix());
     parseRfc3339Timestamp(options.getSnapshotTime());
   }
 
@@ -129,9 +129,9 @@ public final class SpannerExporterMain {
     String canonicalSnapshotTime = canonicalizeSnapshotTime(options.getSnapshotTime());
     SpannerTarget target =
         new SpannerTarget(
-            options.getSpannerProjectId().trim(),
-            options.getInstanceId().trim(),
-            options.getDatabaseId().trim());
+            options.getSrcSpannerProjectId().trim(),
+            options.getSrcSpannerInstanceId().trim(),
+            options.getSrcSpannerDatabaseId().trim());
 
     pipeline
         .apply("SeedDiscovery", Create.of("DISCOVER"))
@@ -147,11 +147,11 @@ public final class SpannerExporterMain {
         .apply("ReshufflePartitions", Reshuffle.viaRandomKey())
         .apply(
             "ReadAndWriteAvroShards",
-            ParDo.of(new ReadAndWriteShardFn(target, options.getOutputPrefix())))
+            ParDo.of(new ReadAndWriteShardFn(target, options.getDestGcsPrefix())))
         .apply("GroupShardsByTable", GroupByKey.create())
         .apply(
             "WriteExportSummaries",
-            ParDo.of(new TableExportSummary.WriteExportSummaryFn(options.getOutputPrefix())));
+            ParDo.of(new TableExportSummary.WriteExportSummaryFn(options.getDestGcsPrefix())));
 
     return pipeline;
   }
